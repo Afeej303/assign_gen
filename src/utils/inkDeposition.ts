@@ -1,7 +1,13 @@
 import type { PenProfileSpec, WritingTool } from '../types/handwriting';
 
+export interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
 /**
- * Deterministic Mulberry32 PRNG for reproducible spatial fields and stroke pressure.
+ * Deterministic Mulberry32 PRNG for reproducible spatial fields and writing-session rhythm.
  */
 function createSeededRng(seed: number): () => number {
   let a = seed >>> 0;
@@ -14,7 +20,15 @@ function createSeededRng(seed: number): () => number {
 }
 
 /**
- * Smoothstep interpolation (3t^2 - 2t^3) so value noise fields have continuous
+ * Approximate zero-mean bell-shaped random sample in [-1, +1] (sum of two uniforms).
+ * Avoids harsh uniform extremes while remaining deterministic and fast.
+ */
+function bellRandom(rng: () => number): number {
+  return rng() + rng() - 1;
+}
+
+/**
+ * Smoothstep interpolation (3t^2 - 2t^3) so spatial noise fields have continuous
  * first derivatives — preventing grid seams or patchy speckles inside strokes.
  */
 function smoothstep(t: number): number {
@@ -73,13 +87,8 @@ function sampleSmoothNoise(field: SmoothNoiseField2D, x: number, y: number): num
 }
 
 /**
- * Continuous, gradually varying pen pressure model across a line and within words.
- *
- * Physical behavior modeled:
- * - Gradual wrist pressure rhythm across the line (two low-frequency harmonics).
- * - Slightly firmer initial contact at the start of a word (wordProgress ~ 0.0–0.18).
- * - Subtle pen-lift easing at the trailing edge of a word (wordProgress ~ 0.84–1.0).
- * - Returns a smooth normalized pressure in [-1, +1] centered at 0.
+ * Continuous, gradually varying pen pressure wave across a line and within words.
+ * Returns a smooth normalized baseline tendency in [-1, +1] centered at 0.
  */
 export function createContinuousPressureModel(
   seed: number
@@ -87,34 +96,302 @@ export function createContinuousPressureModel(
   const rng = createSeededRng(seed + 1907);
   const phase1 = rng() * Math.PI * 2;
   const phase2 = rng() * Math.PI * 2;
-  const freq1 = 1.4 + rng() * 1.4;
-  const freq2 = 3.2 + rng() * 2.2;
+  const freq1 = 1.3 + rng() * 1.3;
+  const freq2 = 3.0 + rng() * 2.0;
 
   return (lineProgress: number, wordProgress: number): number => {
     const p = Math.max(0, Math.min(1, lineProgress));
     const wp = Math.max(0, Math.min(1, wordProgress));
 
-    // Gradual continuous pressure wave along the writing stroke
     const lineWave =
-      Math.sin(p * Math.PI * freq1 + phase1) * 0.55 +
-      Math.sin(p * Math.PI * freq2 + phase2) * 0.3;
+      Math.sin(p * Math.PI * freq1 + phase1) * 0.58 +
+      Math.sin(p * Math.PI * freq2 + phase2) * 0.28;
 
-    // Natural pen-down initial contact (slightly firmer) & pen-lift (slightly lighter)
-    const contactBump = wp < 0.2 ? (1 - wp / 0.2) * 0.28 : 0;
-    const liftEase = wp > 0.8 ? -((wp - 0.8) / 0.2) * 0.34 : 0;
+    // Gentle pen-down initial contact & pen-lift easing along the word envelope
+    const contactBump = wp < 0.2 ? (1 - wp / 0.2) * 0.22 : 0;
+    const liftEase = wp > 0.8 ? -((wp - 0.8) / 0.2) * 0.28 : 0;
 
     return Math.max(-1, Math.min(1, lineWave + contactBump + liftEase));
   };
 }
 
+// Physical ballpoint shape-deposition tendencies:
+// Closed loops / multi-turn crossings slow the tungsten ball -> slightly fuller ink contact;
+// Quick straight stems & open narrow strokes move faster -> slightly lighter ink film.
+const DENSE_TURN_LATIN = new Set(
+  'eagmwskxftdbpqBRMWGQ&8690@#%'.split('')
+);
+const FAST_OPEN_LATIN = new Set('lircvjnuyt17-/\\'.split(''));
+const FIRM_PUNCTUATION = new Set('.,;:!?'.split(''));
+const DENSE_ARABIC_RE = /[عغفقمهةضصطظكش]/;
+const FAST_ARABIC_ONLY_RE = /^[\u0621-\u0625\u0627\u062F-\u0632\u0648\u064B-\u065F\u0670]+$/;
+
+function getGlyphShapeInkBias(token: string): number {
+  if (!token) return 0;
+  if (token.length === 1) {
+    if (DENSE_TURN_LATIN.has(token)) return 0.26;
+    if (FAST_OPEN_LATIN.has(token)) return -0.24;
+    if (FIRM_PUNCTUATION.has(token)) return 0.2;
+    if (token >= 'A' && token <= 'Z') return 0.16;
+    if (FAST_ARABIC_ONLY_RE.test(token)) return -0.2;
+    if (DENSE_ARABIC_RE.test(token)) return 0.18;
+    return 0;
+  }
+
+  // Arabic connected cluster (rasm) shape tendency
+  if (FAST_ARABIC_ONLY_RE.test(token)) return -0.2;
+  if (DENSE_ARABIC_RE.test(token)) return 0.16;
+  return token.length >= 4 ? 0.08 : -0.05;
+}
+
+export interface GlyphInkSample {
+  /** Normalized effective ink deposition in [-1, +1] */
+  densityLevel: number;
+  /** Subtle continuous pressure signal in [-1, +1] for micro-contact response */
+  pressureSignal: number;
+}
+
+export interface GlyphInkSessionOptions {
+  /** Smooth adjacent correlation slightly more for connected cursive / Arabic joins */
+  isCursiveConnected: boolean;
+  /** Weight of gradual baseline pressure wave (0 - 1) */
+  pressureVariation: number;
+}
+
+/**
+ * Correlated per-glyph / per-cluster ink-density writing-session model.
+ *
+ * Combines five physical influences instead of independent per-character randomness:
+ * 1. Slowly varying baseline pressure wave across the line.
+ * 2. Smoothly drifting word-level rhythm tendency.
+ * 3. AR(1) correlated local pen-contact state between neighboring glyphs.
+ * 4. Physical letter-shape ink deposition bias (closed loops/crossings vs fast stems).
+ * 5. Sequence start/end pen contact & occasional fast ball-glide lighter letter.
+ */
+export function createGlyphInkSessionModel(
+  lineSeed: number,
+  options: GlyphInkSessionOptions
+) {
+  const rng = createSeededRng(lineSeed + 4219);
+  const linePressureAt = createContinuousPressureModel(lineSeed);
+
+  const rho = options.isCursiveConnected ? 0.36 : 0.22;
+  const innovScale = Math.sqrt(1 - rho * rho);
+
+  let lastWordId = -1;
+  let wordTendency = bellRandom(rng) * 0.55;
+  let localState = bellRandom(rng) * 0.45;
+  let prevDensity = 0;
+  let lastWasGlideDip = false;
+
+  return {
+    nextGlyph(params: {
+      token: string;
+      lineProgress: number;
+      wordProgress: number;
+      wordId: number;
+      isWordStart: boolean;
+      isWordEnd: boolean;
+    }): GlyphInkSample {
+      if (params.wordId !== lastWordId) {
+        wordTendency = wordTendency * 0.44 + bellRandom(rng) * 0.72;
+        wordTendency = Math.max(-1, Math.min(1, wordTendency));
+        lastWordId = params.wordId;
+      }
+
+      const pressureSignal = linePressureAt(params.lineProgress, params.wordProgress);
+      localState = rho * localState + innovScale * bellRandom(rng);
+
+      const shapeBias = getGlyphShapeInkBias(params.token);
+
+      // Natural sequence start (pen-down) and end (pen-lift) contact tendency
+      let sequenceBias = 0;
+      if (params.isWordStart) {
+        // Most word starts begin with firmer contact; occasionally (~15%) a dry ballpoint start
+        sequenceBias = rng() < 0.15 ? -0.28 : 0.22 + rng() * 0.12;
+      } else if (params.isWordEnd) {
+        sequenceBias = -(0.2 + rng() * 0.16);
+      } else if (!lastWasGlideDip && rng() < 0.11) {
+        // Occasional natural quick-glide lighter letter mid-word
+        sequenceBias = -(0.22 + rng() * 0.14);
+        lastWasGlideDip = true;
+      } else {
+        lastWasGlideDip = false;
+      }
+
+      const pressureWeight = 0.2 + options.pressureVariation * 0.26;
+      let raw =
+        pressureSignal * pressureWeight +
+        wordTendency * 0.24 +
+        localState * 0.46 +
+        shapeBias * 0.3 +
+        sequenceBias * 0.42;
+
+      // Subtle anti-monotony separation so adjacent letters rarely stall at identical darkness
+      const deltaFromPrev = raw - prevDensity;
+      const minStep = options.isCursiveConnected ? 0.11 : 0.16;
+      if (Math.abs(deltaFromPrev) < minStep) {
+        const dir =
+          Math.abs(deltaFromPrev) > 0.005
+            ? Math.sign(deltaFromPrev)
+            : rng() < 0.5
+            ? 1
+            : -1;
+        raw += dir * (minStep - Math.abs(deltaFromPrev)) * 0.85;
+      }
+
+      const densityLevel = Math.max(-1, Math.min(1, raw));
+      prevDensity = densityLevel;
+
+      return { densityLevel, pressureSignal };
+    },
+  };
+}
+
+export interface ResolvedGlyphInkStyle {
+  r: number;
+  g: number;
+  b: number;
+  alpha: number;
+}
+
+/**
+ * Translates a glyph's coherent densityLevel [-1, +1] into crisp opacity, Beer-Lambert
+ * pigment darkening/lightening, and subtle ink-saturation modulation — keeping stroke
+ * width 100% independent of ink darkness.
+ */
+export function resolveGlyphInkStyle(
+  rgb: RgbColor,
+  tool: WritingTool,
+  penProfile: PenProfileSpec,
+  inkDensity: number,
+  letterInkVariation: number,
+  densityLevel: number
+): ResolvedGlyphInkStyle {
+  const toolDensityBase =
+    tool === 'pencil'
+      ? inkDensity * 0.84
+      : tool === 'marker'
+      ? inkDensity * 0.86
+      : tool === 'gel'
+      ? Math.min(1, inkDensity * 1.03)
+      : inkDensity;
+
+  const toolVarScale =
+    tool === 'pencil' ? 1.12 : tool === 'gel' ? 0.68 : tool === 'marker' ? 0.78 : 1.0;
+
+  const effRange = letterInkVariation * penProfile.letterVariationRange * toolVarScale;
+
+  // Reserve a small amount of optical headroom below 1.0 so darker letters visibly deepen
+  // while lighter letters cleanly ease — keeping median darkness crisp and readable.
+  const headroomShift = effRange * 0.26;
+  const centeredAlpha = Math.max(0.56, toolDensityBase - headroomShift);
+
+  const alphaDelta =
+    densityLevel >= 0
+      ? densityLevel * effRange * 0.68
+      : densityLevel * effRange * 0.84;
+
+  const alpha = Math.max(0.52, Math.min(0.985, centeredAlpha + alphaDelta));
+
+  let r = rgb.r;
+  let g = rgb.g;
+  let b = rgb.b;
+
+  if (effRange > 0.005) {
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+    if (densityLevel > 0) {
+      // Beer-Lambert optical deepening + subtle chroma richness on fuller ink contact
+      const deepen = Math.min(0.36, densityLevel * effRange * 1.12);
+      const mul = 1 - deepen;
+      const satBoost = 1 + Math.min(0.14, densityLevel * effRange * 0.36);
+
+      r = (lum + (r - lum) * satBoost) * mul;
+      g = (lum + (g - lum) * satBoost) * mul;
+      b = (lum + (b - lum) * satBoost) * mul;
+    } else if (densityLevel < 0) {
+      // Thinner oil-paste ink film lets slightly more diffuse paper reflectance show through
+      const lighten = Math.min(0.22, -densityLevel * effRange * 0.62);
+      const satEase = 1 - Math.min(0.12, -densityLevel * effRange * 0.32);
+
+      const sr = lum + (r - lum) * satEase;
+      const sg = lum + (g - lum) * satEase;
+      const sb = lum + (b - lum) * satEase;
+
+      r = sr + (214 - sr) * lighten;
+      g = sg + (217 - sg) * lighten;
+      b = sb + (224 - sb) * lighten;
+    }
+  }
+
+  return {
+    r: Math.max(0, Math.min(255, Math.round(r))),
+    g: Math.max(0, Math.min(255, Math.round(g))),
+    b: Math.max(0, Math.min(255, Math.round(b))),
+    alpha,
+  };
+}
+
+export interface ArabicClusterSpan {
+  start: number;
+  end: number;
+  text: string;
+}
+
+// Right-joining-only Arabic letters that NEVER cursively connect to the following letter
+const ARABIC_NON_LEFT_JOINING = new Set([
+  '\u0621', // ء
+  '\u0622', // آ
+  '\u0623', // أ
+  '\u0624', // ؤ
+  '\u0625', // إ
+  '\u0627', // ا
+  '\u0629', // ة
+  '\u062F', // د
+  '\u0630', // ذ
+  '\u0631', // ر
+  '\u0632', // ز
+  '\u0648', // و
+  '\u0671', // ٱ
+]);
+
+const ARABIC_COMBINING_RE = /[\u064B-\u065F\u0670]/;
+
+/**
+ * Identifies natural non-joining Arabic rasm cluster boundaries within a word.
+ * Used strictly for measuring cumulative spans on the intact word (never for splitting
+ * fillText calls), guaranteeing 100% preservation of Arabic contextual shaping and ligatures.
+ */
+export function splitArabicNonJoiningClusters(word: string): ArabicClusterSpan[] {
+  if (!word) return [];
+  const clusters: ArabicClusterSpan[] = [];
+  let start = 0;
+  let i = 0;
+
+  while (i < word.length) {
+    const ch = word[i];
+    i++;
+    // Keep any attached Arabic diacritics (harakat) with their base character
+    while (i < word.length && ARABIC_COMBINING_RE.test(word[i])) {
+      i++;
+    }
+    if (ARABIC_NON_LEFT_JOINING.has(ch) && i < word.length) {
+      clusters.push({ start, end: i, text: word.slice(start, i) });
+      start = i;
+    }
+  }
+
+  if (start < word.length) {
+    clusters.push({ start, end: word.length, text: word.slice(start) });
+  }
+
+  return clusters;
+}
+
 /**
  * Computes fast O(1)-per-pixel local ink coverage density C(x, y) in [0, 1] over the
  * active row band [minY..maxY] using a separable sliding window of radius R.
- *
- * Geometry-aware interpretation for fine-tip monoline strokes:
- * - C(x, y) ≈ 0.36–0.50: regular continuous stroke interior
- * - C(x, y) > 0.54:      stroke intersection, T-junction, tight loop, or connected letter overlap
- * - C(x, y) < 0.30:      stroke beginning / ending terminal (open tip)
  */
 function computeLocalStrokeCoverage(
   alphaBuf: Uint8ClampedArray,
@@ -175,10 +452,10 @@ function computeLocalStrokeCoverage(
 export interface InkDepositionParams {
   edgeRoughness: number; // 0 - 1
   pressureVariation: number; // 0 - 1
-  inkFlowVariation: number; // 0 - 1 (smooth correlated intra-stroke density)
-  inkAccumulation: number; // 0 - 1 (intersections, joins & slow direction transitions)
-  terminalVariation: number; // 0 - 1 (natural pen-down / pen-lift stroke endings)
-  paperGrain: number; // 0 - 1 (paper cellulose interaction with ballpoint ink)
+  inkFlowVariation: number; // 0 - 1 (secondary subtle intra-stroke density)
+  inkAccumulation: number; // 0 - 1 (subtle intersections, joins & tight bends)
+  terminalVariation: number; // 0 - 1 (subtle pen-down / pen-lift stroke endings)
+  paperGrain: number; // 0 - 1 (subtle paper cellulose interaction)
   tool: WritingTool;
   penProfile: PenProfileSpec;
   renderScale: number;
@@ -186,14 +463,11 @@ export interface InkDepositionParams {
 }
 
 /**
- * Stroke-aware physical ink deposition pass applied to the transparent offscreen ink layer.
+ * Secondary, restrained stroke-aware physical ink deposition pass applied to the
+ * transparent offscreen ink layer after per-letter ink densities are rendered.
  *
- * Separates and combines five physical phenomena without artificial speckles, blobs, or blur:
- * 1. Subtle micro-displacement (edgeRoughness) strictly capped to fine-tip limits.
- * 2. Smooth correlated 2-octave intra-stroke ink density variation (never single-pixel noise).
- * 3. Geometry-aware Beer-Lambert ink accumulation at intersections, overlaps, & tight bends.
- * 4. Natural stroke beginnings/endings detected via low local coverage at open terminals.
- * 5. Subtle paper-fiber transfer modulation coupled with local ink pressure.
+ * Intentionally kept subtle so each letter remains visually coherent throughout its
+ * own body and letter-to-letter variation stays the primary cue.
  */
 export function applyStrokeAwareInkDeposition(
   inkCanvas: HTMLCanvasElement,
@@ -222,12 +496,12 @@ export function applyStrokeAwareInkDeposition(
   }
   if (maxY < minY) return;
 
-  const pad = Math.ceil(5 * params.renderScale);
+  const pad = Math.ceil(4 * params.renderScale);
   minY = Math.max(0, minY - pad);
   maxY = Math.min(h - 1, maxY + pad);
 
   // Step 1: Optional restrained sub-pixel edge irregularity (preserves fine loops & Arabic ligatures)
-  const toolRoughScale = params.tool === 'pencil' ? 1.25 : 1.0;
+  const toolRoughScale = params.tool === 'pencil' ? 1.2 : 1.0;
   const dispScale =
     params.edgeRoughness *
     params.penProfile.maxDisplacementPx *
@@ -247,7 +521,6 @@ export function applyStrokeAwareInkDeposition(
         const idx = (rowIdx + x) * 4;
         const centerA = src[idx + 3];
 
-        // Skip pixels with zero ink in immediate neighborhood
         if (
           centerA === 0 &&
           (x === 0 || src[idx - 1] === 0) &&
@@ -316,57 +589,56 @@ export function applyStrokeAwareInkDeposition(
 
   const data = workingImg.data;
 
-  // Step 2: Geometry-aware local stroke coverage map C(x, y)
-  // Radius is calibrated to physical pen tip width so intersections vs. straight stems vs. terminals separate cleanly
+  // Step 2: Geometry-aware local stroke coverage map C(x, y) tuned for fine 0.3-0.38mm strokes
   const coverageRadius = Math.max(
     1,
     Math.round(params.penProfile.coverageRadiusPx * params.renderScale)
   );
   const coverage = computeLocalStrokeCoverage(data, w, minY, maxY, coverageRadius);
 
-  // Step 3: Smooth spatially correlated physical fields (NO single-pixel white noise!)
-  // - Macro intra-stroke flow (~24 logical px): smooth gradual density variation along strokes
-  // - Mid-scale ball-roll flow (~8.5 logical px): subtle curve/straight contact modulation
-  // - Terminal polarity (~19 logical px): distinguishes pen-down contact vs. pen-lift endings
-  // - Paper cellulose interaction (~3.8 logical px): subtle fine paper tooth under lighter ink
+  // Step 3: Smooth spatially correlated secondary fields (zero single-pixel white noise)
   const macroFlowField = createSmoothNoiseField(
     params.pageSeed + 1013,
-    24 * params.renderScale,
+    22 * params.renderScale,
     64
   );
   const midFlowField = createSmoothNoiseField(
     params.pageSeed + 2027,
-    8.5 * params.renderScale,
+    9.5 * params.renderScale,
     64
   );
   const terminalField = createSmoothNoiseField(
     params.pageSeed + 3037,
-    19 * params.renderScale,
+    18 * params.renderScale,
     64
   );
   const paperToothField = createSmoothNoiseField(
     params.pageSeed + 4051,
-    3.8 * params.renderScale,
+    4.0 * params.renderScale,
     64
   );
 
-  // Tool-aware physical scaling (ballpoint vs pencil vs gel)
   const toolFlowScale =
-    params.tool === 'pencil' ? 1.35 : params.tool === 'gel' ? 0.65 : 1.0;
+    params.tool === 'pencil' ? 1.35 : params.tool === 'gel' ? 0.6 : 1.0;
   const flowAmp =
     params.inkFlowVariation * params.penProfile.densityFluctuation * toolFlowScale;
   const accumAmp =
     params.inkAccumulation *
     params.penProfile.accumulationStrength *
-    (params.tool === 'pencil' ? 0.65 : 1.0);
+    (params.tool === 'pencil' ? 0.6 : 1.0);
   const termAmp =
     params.terminalVariation * params.penProfile.terminalVariationRange;
   const paperAmp =
     params.paperGrain *
     params.penProfile.paperInteractionStrength *
-    (params.tool === 'pencil' ? 1.65 : 1.0);
+    (params.tool === 'pencil' ? 1.55 : 1.0);
 
-  // Step 4: Modulate ink deposition & Beer-Lambert optical darkening strictly on inked pixels
+  if (flowAmp < 0.002 && accumAmp < 0.002 && termAmp < 0.002 && paperAmp < 0.002) {
+    ctx.putImageData(workingImg, 0, 0);
+    return;
+  }
+
+  // Step 4: Subtle secondary modulation preserving each letter's coherent body
   for (let y = minY; y <= maxY; y++) {
     const bandRowOffset = (y - minY) * w;
     const rowIdx = y * w;
@@ -377,78 +649,68 @@ export function applyStrokeAwareInkDeposition(
       if (baseAlpha === 0) continue;
 
       const localCov = coverage[bandRowOffset + x];
+      const coreWeight = baseAlpha >= 135 ? 1 : baseAlpha / 135;
 
-      // Solid-core weight [0..1] prevents anti-aliased outer edge pixels from haloing or eroding
-      const coreWeight = baseAlpha >= 140 ? 1 : baseAlpha / 140;
+      // 4a. Restrained smooth intra-stroke ink sheen (strictly secondary to glyph-level variation)
+      let flowShift = 0;
+      if (flowAmp > 0.002) {
+        const macroN = sampleSmoothNoise(macroFlowField, x, y);
+        const midN = sampleSmoothNoise(midFlowField, x, y);
+        const correlatedFlow = (macroN * 0.7 + midN * 0.3) * 2 - 1;
+        flowShift = correlatedFlow * flowAmp;
+      }
 
-      // 4a. Smooth correlated intra-stroke ink density variation (centered near 0)
-      const macroN = sampleSmoothNoise(macroFlowField, x, y);
-      const midN = sampleSmoothNoise(midFlowField, x, y);
-      const correlatedFlow = (macroN * 0.66 + midN * 0.34) * 2 - 1; // [-1, +1]
-      const flowShift = correlatedFlow * flowAmp;
-
-      // 4b. Geometry-aware intersection, overlap & slow-turn ink accumulation
-      // Smooth ramp strictly on solid stroke pixels where local coverage exceeds a normal straight stem (> 0.45)
+      // 4b. Subtle geometry-aware junction accumulation strictly on crossings & tight bends (> 0.39)
       let accumFactor = 0;
-      if (accumAmp > 0.005 && localCov > 0.45) {
-        const t = Math.min(1, (localCov - 0.45) / 0.32);
+      if (accumAmp > 0.003 && localCov > 0.39) {
+        const t = Math.min(1, (localCov - 0.39) / 0.28);
         accumFactor = smoothstep(t) * accumAmp * coreWeight;
       }
 
-      // 4c. Natural stroke beginnings & endings (low local coverage at solid open terminals < 0.29)
+      // 4c. Subtle open stroke-tip variation strictly on true terminals (< 0.21)
       let terminalShift = 0;
-      if (termAmp > 0.005 && localCov < 0.29 && baseAlpha > 72) {
-        const tipWeight = smoothstep(Math.min(1, (0.29 - localCov) / 0.19)) * coreWeight;
-        const polarity = sampleSmoothNoise(terminalField, x, y); // [0, 1]
-        if (polarity < 0.58) {
-          // Pen-lift easing: slightly lighter ink film at lifting terminal
-          const liftAmt = (0.58 - polarity) / 0.58;
-          terminalShift = -tipWeight * liftAmt * termAmp;
+      if (termAmp > 0.003 && localCov < 0.21 && baseAlpha > 72) {
+        const tipWeight = smoothstep(Math.min(1, (0.21 - localCov) / 0.14)) * coreWeight;
+        const polarity = sampleSmoothNoise(terminalField, x, y);
+        if (polarity < 0.56) {
+          terminalShift = -tipWeight * ((0.56 - polarity) / 0.56) * termAmp;
         } else {
-          // Initial pen-down touch: subtle contact richness
-          const touchAmt = (polarity - 0.58) / 0.42;
-          terminalShift = tipWeight * touchAmt * termAmp * 0.54;
+          terminalShift = tipWeight * ((polarity - 0.56) / 0.44) * termAmp * 0.5;
         }
       }
 
-      // 4d. Subtle paper cellulose interaction (valleys receive slightly less ballpoint paste
-      // when local pressure/flow is lighter; firmer strokes press ink into paper valleys)
+      // 4d. Ultra-subtle paper-tooth transfer modulation
       let paperShift = 0;
-      if (paperAmp > 0.003) {
-        const tooth = sampleSmoothNoise(paperToothField, x, y) * 2 - 1; // [-1, +1]
-        const pressureResistance = Math.max(0.45, 1 - Math.max(0, flowShift + accumFactor) * 1.4);
+      if (paperAmp > 0.002) {
+        const tooth = sampleSmoothNoise(paperToothField, x, y) * 2 - 1;
+        const pressureResistance = Math.max(0.5, 1 - Math.max(0, accumFactor) * 1.2);
         paperShift = tooth * paperAmp * pressureResistance * (0.4 + 0.6 * coreWeight);
       }
 
-      // Combine deposition delta multiplicatively so anti-aliased edge pixels remain crisp with zero halo
-      const densityDelta = flowShift + accumFactor * 0.78 + terminalShift + paperShift;
-      const densityMul = Math.max(0.64, Math.min(1.36, 1 + densityDelta));
+      const densityDelta = flowShift + accumFactor * 0.48 + terminalShift + paperShift;
+      const densityMul = Math.max(0.84, Math.min(1.18, 1 + densityDelta));
       const nextAlpha = Math.min(252, baseAlpha * densityMul);
 
-      // Beer-Lambert physical pigment response:
-      // - Richer ink accumulation / higher flow deepens RGB slightly (darker, richer ink film)
-      // - Lighter ink film allows tiny bit more diffuse paper reflectance (subtle RGB lift)
       const pigmentDarken =
-        accumFactor * 0.42 +
-        Math.max(0, flowShift) * 0.28 +
-        Math.max(0, terminalShift) * 0.24;
+        accumFactor * 0.28 +
+        Math.max(0, flowShift) * 0.16 +
+        Math.max(0, terminalShift) * 0.14;
       const pigmentLighten =
-        Math.max(0, -flowShift) * 0.16 + Math.max(0, -terminalShift) * 0.18;
+        Math.max(0, -flowShift) * 0.1 + Math.max(0, -terminalShift) * 0.12;
 
       const r0 = data[idx];
       const g0 = data[idx + 1];
       const b0 = data[idx + 2];
 
-      const darkMul = Math.max(0.62, 1 - pigmentDarken);
+      const darkMul = Math.max(0.76, 1 - pigmentDarken);
       let r = r0 * darkMul;
       let g = g0 * darkMul;
       let b = b0 * darkMul;
 
       if (pigmentLighten > 0.002) {
-        // Gentle shift toward lightened desaturated ink (never milky gray)
-        r += (210 - r) * pigmentLighten * 0.35;
-        g += (214 - g) * pigmentLighten * 0.35;
-        b += (222 - b) * pigmentLighten * 0.35;
+        r += (214 - r) * pigmentLighten * 0.3;
+        g += (217 - g) * pigmentLighten * 0.3;
+        b += (224 - b) * pigmentLighten * 0.3;
       }
 
       data[idx] = r < 0 ? 0 : r > 255 ? 255 : r;

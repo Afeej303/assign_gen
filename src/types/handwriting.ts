@@ -101,7 +101,9 @@ export interface PenProfileSpec {
   bulletRadiusScale: number;
   /** Maximum displacement radius in logical px when edgeRoughness = 1 */
   maxDisplacementPx: number;
-  /** Base correlated intra-stroke ink density fluctuation range */
+  /** Primary correlated letter-to-letter ink density variation amplitude */
+  letterVariationRange: number;
+  /** Secondary subtle correlated intra-stroke ink density fluctuation range */
   densityFluctuation: number;
   /** Geometry-aware intersection / slow-turn ink accumulation strength */
   accumulationStrength: number;
@@ -127,11 +129,12 @@ export interface HandwritingConfig {
   tool: WritingTool;
   inkColor: string;
 
-  // Procedural Perturbation & Geometry-Aware Ink Deposition
+  // Procedural Perturbation & Ink Density Variation
   messiness: number; // 0 - 1
-  pressureVariation: number; // 0 - 1 (continuous gradual pressure curve)
-  inkFlowVariation: number; // 0 - 1 (smooth correlated intra-stroke density modulation)
-  inkAccumulation: number; // 0 - 1 (intersection, overlap & slow-turn darkening)
+  letterInkVariation: number; // 0 - 1 (primary correlated glyph-to-glyph ink density variation)
+  pressureVariation: number; // 0 - 1 (continuous gradual baseline pressure tendency)
+  inkFlowVariation: number; // 0 - 1 (secondary subtle intra-stroke density modulation)
+  inkAccumulation: number; // 0 - 1 (subtle intersection & slow-turn darkening)
   terminalVariation: number; // 0 - 1 (natural pen-down / pen-lift endings)
   edgeRoughness: number; // 0 - 1 (restrained micro-irregularity)
   glyphVariantMixing: boolean;

@@ -402,8 +402,34 @@ export function StylePanel({
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
+            <label htmlFor="slider-letter-ink" className="font-medium text-[#374151]">
+              Letter-to-Letter Ink Variation
+            </label>
+            <span className="font-mono tabular-nums text-[#4B5563]">
+              {Math.round(config.letterInkVariation * 100)}%
+            </span>
+          </div>
+          <input
+            id="slider-letter-ink"
+            type="range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={config.letterInkVariation}
+            onChange={(e) =>
+              onUpdateConfig({ letterInkVariation: parseFloat(e.target.value) })
+            }
+            className="studio-slider"
+          />
+          <p className="text-[11px] text-[#6B7280]">
+            Correlated glyph-to-glyph opacity and saturation rhythm across neighboring letters and Arabic clusters.
+          </p>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
             <label htmlFor="slider-pressure" className="font-medium text-[#374151]">
-              Pen Pressure Fluctuation
+              Pen Pressure Drift
             </label>
             <span className="font-mono tabular-nums text-[#4B5563]">
               {Math.round(config.pressureVariation * 100)}%
@@ -422,14 +448,14 @@ export function StylePanel({
             className="studio-slider"
           />
           <p className="text-[11px] text-[#6B7280]">
-            Gradual wrist pressure wave across words and lines (initial contact to pen-lift).
+            Slowly changing baseline pressure tendency across words and lines.
           </p>
         </div>
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
             <label htmlFor="slider-ink-flow" className="font-medium text-[#374151]">
-              Intra-Stroke Ink Flow
+              Subtle Within-Stroke Flow
             </label>
             <span className="font-mono tabular-nums text-[#4B5563]">
               {Math.round(config.inkFlowVariation * 100)}%
@@ -448,7 +474,7 @@ export function StylePanel({
             className="studio-slider"
           />
           <p className="text-[11px] text-[#6B7280]">
-            Smooth spatially correlated density variation along continuous strokes without speckle noise.
+            Restrained secondary tonal smoothness inside continuous strokes without speckles.
           </p>
         </div>
 
