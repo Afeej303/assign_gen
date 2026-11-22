@@ -1,0 +1,6 @@
+{
+  "name": "Scripta Studio",
+  "description": "Realistic handwriting synthesis studio that transforms Markdown, rich-text paste, and Word (.docx) documents into multi-page handwritten sheets with bilingual LTR/RTL support, ink physics, scanner effects, and PDF/PNG export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

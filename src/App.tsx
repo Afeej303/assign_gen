@@ -1,0 +1,522 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  FileText,
+  ListTree,
+  PenTool,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { ContentPanel } from './components/ContentPanel';
+import { LinesPanel } from './components/LinesPanel';
+import { PagePanel } from './components/PagePanel';
+import { PreviewDesk } from './components/PreviewDesk';
+import { StylePanel } from './components/StylePanel';
+import { TopHeader } from './components/TopHeader';
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_MARKDOWN,
+  ENGLISH_FONTS,
+  STYLE_PRESETS,
+} from './constants/fontsAndPresets';
+import type {
+  HandwritingConfig,
+  InputMode,
+  InspectorTab,
+  LineOverride,
+  RenderedPageMeta,
+} from './types/handwriting';
+import {
+  EXPORT_DPI,
+  PREVIEW_DPI,
+  renderDocumentToCanvases,
+} from './utils/canvasRenderer';
+import { parseMarkdownToLines } from './utils/documentParser';
+import { exportPageToPng, exportPagesToPdf } from './utils/exportUtils';
+
+const INSPECTOR_TABS: Array<{
+  id: InspectorTab;
+  label: string;
+  icon: typeof FileText;
+}> = [
+  { id: 'content', label: 'Content', icon: FileText },
+  { id: 'style', label: 'Style', icon: PenTool },
+  { id: 'page', label: 'Page', icon: SlidersHorizontal },
+  { id: 'lines', label: 'Lines', icon: ListTree },
+];
+
+export default function App() {
+  const [markdown, setMarkdown] = useState<string>(DEFAULT_MARKDOWN);
+  const [inputMode, setInputMode] = useState<InputMode>('markdown');
+  const [activeTab, setActiveTab] = useState<InspectorTab>('content');
+  const [mobilePane, setMobilePane] = useState<'controls' | 'preview'>('controls');
+
+  const [config, setConfig] = useState<HandwritingConfig>(DEFAULT_CONFIG);
+  const [activePresetId, setActivePresetId] = useState<string | null>(
+    'ballpoint-notebook'
+  );
+  const [lineOverrides, setLineOverrides] = useState<
+    Record<number, LineOverride>
+  >({});
+  const [selectedLineIndex, setSelectedLineIndex] = useState<number | null>(0);
+
+  const [canvases, setCanvases] = useState<HTMLCanvasElement[]>([]);
+  const [pagesMeta, setPagesMeta] = useState<RenderedPageMeta[]>([]);
+  const [fontsVersion, setFontsVersion] = useState<number>(0);
+  const [isRendering, setIsRendering] = useState<boolean>(false);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = window.setTimeout(() => setToastMessage(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toastMessage]);
+
+  const parsedLines = useMemo(
+    () => parseMarkdownToLines(markdown),
+    [markdown]
+  );
+
+  const wordCount = useMemo(() => {
+    const trimmed = markdown.trim();
+    if (!trimmed) return 0;
+    return trimmed
+      .replace(/\[fs:\d+(?:\.\d+)?\]/gi, '')
+      .split(/\s+/)
+      .filter(Boolean).length;
+  }, [markdown]);
+
+  const hasText = useMemo(
+    () => parsedLines.some((line) => line.blockType !== 'blank'),
+    [parsedLines]
+  );
+
+  // Ensure active English & Arabic fonts are fully loaded before canvas measurement/drawing
+  useEffect(() => {
+    let cancelled = false;
+    const activeEn = config.customEnglishFont
+      ? config.customEnglishFont.family
+      : config.englishFont;
+    const activeAr = config.customArabicFont
+      ? config.customArabicFont.family
+      : config.arabicFont;
+
+    const companionEn =
+      config.glyphVariantMixing && !config.customEnglishFont
+        ? ENGLISH_FONTS.find((f) => f.family === config.englishFont)?.companionFamily
+        : undefined;
+
+    const loadActiveFonts = async () => {
+      if (!('fonts' in document)) return;
+      try {
+        const loads: Array<Promise<unknown>> = [
+          document.fonts.load(`400 32px "${activeEn}"`),
+          document.fonts.load(`700 32px "${activeEn}"`),
+          document.fonts.load(`200 32px "${activeAr}"`, 'ابتثجحخد'),
+          document.fonts.load(`300 32px "${activeAr}"`, 'ابتثجحخد'),
+          document.fonts.load(`400 32px "${activeAr}"`, 'ابتثجحخد'),
+          document.fonts.load(`500 32px "${activeAr}"`, 'ابتثجحخد'),
+          document.fonts.load(`600 32px "${activeAr}"`, 'ابتثجحخد'),
+          document.fonts.ready,
+        ];
+        if (companionEn) {
+          loads.push(document.fonts.load(`400 32px "${companionEn}"`));
+        }
+        await Promise.allSettled(loads);
+      } finally {
+        if (!cancelled) {
+          setFontsVersion((v) => v + 1);
+        }
+      }
+    };
+
+    void loadActiveFonts();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    config.englishFont,
+    config.arabicFont,
+    config.customEnglishFont,
+    config.customArabicFont,
+    config.glyphVariantMixing,
+    config.fontWeight,
+    config.penProfile,
+  ]);
+
+  // Debounced multi-page canvas rendering at snappy 150 DPI for live interactive preview
+  useEffect(() => {
+    if (!hasText) {
+      setCanvases([]);
+      setPagesMeta([]);
+      setIsRendering(false);
+      return;
+    }
+
+    setIsRendering(true);
+    const delay = config.scanEnabled ? 105 : 50;
+    const handle = window.setTimeout(() => {
+      const result = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
+        targetDpi: PREVIEW_DPI,
+      });
+      setCanvases(result.canvases);
+      setPagesMeta(result.pagesMeta);
+      setIsRendering(false);
+    }, delay);
+
+    return () => window.clearTimeout(handle);
+  }, [parsedLines, lineOverrides, config, fontsVersion, hasText]);
+
+  const handleUpdateConfig = useCallback((patch: Partial<HandwritingConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+    setActivePresetId(null);
+  }, []);
+
+  const handleSelectPreset = useCallback(
+    (presetId: string) => {
+      const preset = STYLE_PRESETS.find((p) => p.id === presetId);
+      if (!preset) return;
+      setConfig((prev) => ({
+        ...prev,
+        ...preset.patch,
+        customEnglishFont: null,
+        customArabicFont: null,
+      }));
+      setActivePresetId(preset.id);
+      showToast(`Applied preset: ${preset.name}`);
+    },
+    [showToast]
+  );
+
+  const handleReseed = useCallback(() => {
+    setConfig((prev) => ({ ...prev, randomSeed: prev.randomSeed + 1 }));
+  }, []);
+
+  const handleUploadCustomFont = useCallback(
+    async (script: 'english' | 'arabic', file: File) => {
+      const validExt = /\.(ttf|woff|woff2|otf)$/i.test(file.name);
+      if (!validExt) {
+        showToast('Unsupported font format. Use .ttf, .woff, .woff2, or .otf.');
+        return;
+      }
+
+      try {
+        const buffer = await file.arrayBuffer();
+        const baseName = file.name.replace(/\.[^/.]+$/, '');
+        const uniqueFamily = `Custom_${script}_${Date.now()}`;
+        const fontFace = new FontFace(uniqueFamily, buffer);
+        const loadedFace = await fontFace.load();
+        document.fonts.add(loadedFace);
+
+        const record = {
+          name: baseName,
+          family: uniqueFamily,
+          fileName: file.name,
+        };
+
+        setConfig((prev) =>
+          script === 'english'
+            ? { ...prev, customEnglishFont: record }
+            : { ...prev, customArabicFont: record }
+        );
+        setActivePresetId(null);
+        setFontsVersion((v) => v + 1);
+        showToast(
+          `Loaded custom ${script === 'english' ? 'English' : 'Arabic'} font: ${baseName}`
+        );
+      } catch {
+        showToast('Could not load that font file. Check that the font is valid.');
+      }
+    },
+    [showToast]
+  );
+
+  const handleClearCustomFont = useCallback(
+    (script: 'english' | 'arabic') => {
+      setConfig((prev) =>
+        script === 'english'
+          ? { ...prev, customEnglishFont: null }
+          : { ...prev, customArabicFont: null }
+      );
+      showToast(
+        `Switched back to built-in ${script === 'english' ? 'English' : 'Arabic'} font`
+      );
+    },
+    [showToast]
+  );
+
+  const handleUpdateLineOverride = useCallback(
+    (index: number, patch: Partial<LineOverride>) => {
+      setLineOverrides((prev) => {
+        const current = prev[index] ?? {};
+        const next: LineOverride = { ...current, ...patch };
+        return { ...prev, [index]: next };
+      });
+    },
+    []
+  );
+
+  const handleResetLineOverride = useCallback((index: number) => {
+    setLineOverrides((prev) => {
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
+  }, []);
+
+  const handleResetAllOverrides = useCallback(() => {
+    setLineOverrides({});
+    showToast('Reset all per-line customizations');
+  }, [showToast]);
+
+  const handleBatchApply = useCallback(
+    (scope: 'all' | 'headings' | 'normal', sourceOverride: LineOverride) => {
+      const nextOverrides: Record<number, LineOverride> = { ...lineOverrides };
+      let affected = 0;
+
+      parsedLines.forEach((line) => {
+        const isHeading = line.blockType.startsWith('h');
+        const isNormal =
+          line.blockType === 'paragraph' || line.blockType === 'bullet';
+
+        const shouldApply =
+          scope === 'all' ||
+          (scope === 'headings' && isHeading) ||
+          (scope === 'normal' && isNormal);
+
+        if (shouldApply) {
+          nextOverrides[line.index] = {
+            ...nextOverrides[line.index],
+            ...sourceOverride,
+          };
+          affected += 1;
+        }
+      });
+
+      setLineOverrides(nextOverrides);
+      const label =
+        scope === 'all'
+          ? 'all lines'
+          : scope === 'headings'
+          ? 'all headings'
+          : 'all body lines';
+      showToast(`Applied line style to ${affected} ${label}`);
+    },
+    [lineOverrides, parsedLines, showToast]
+  );
+
+  const handleEditRawLine = useCallback((index: number, nextRawLine: string) => {
+    setMarkdown((prev) => {
+      const split = prev.replace(/\r\n/g, '\n').split('\n');
+      if (index < 0 || index >= split.length) return prev;
+      split[index] = nextRawLine;
+      return split.join('\n');
+    });
+  }, []);
+
+  const handleExportPdf = useCallback(() => {
+    if (!hasText) return;
+    setIsExportingPdf(true);
+    // Yield a frame so button state updates visibly before crisp 300 DPI render & jsPDF pack
+    window.setTimeout(() => {
+      try {
+        const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
+          targetDpi: EXPORT_DPI,
+        });
+        exportPagesToPdf(hiRes.canvases, 'handwritten_assignment.pdf', {
+          useScanCompression: config.scanEnabled,
+          jpegQuality: config.pdfJpegQuality,
+        });
+        const modeLabel = config.scanEnabled
+          ? `300 DPI scan JPEG (${Math.round(config.pdfJpegQuality * 100)}%)`
+          : '300 DPI lossless PNG';
+        showToast(
+          `Exported ${hiRes.canvases.length}-page handwritten_assignment.pdf (${modeLabel})`
+        );
+      } catch {
+        showToast('PDF export encountered an error. Please try again.');
+      } finally {
+        setIsExportingPdf(false);
+      }
+    }, 30);
+  }, [hasText, parsedLines, lineOverrides, config, showToast]);
+
+  const handleDownloadPng = useCallback(
+    (pageIndex: number) => {
+      if (!hasText) return;
+      const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
+        targetDpi: EXPORT_DPI,
+      });
+      const target = hiRes.canvases[pageIndex];
+      if (!target) return;
+      exportPageToPng(target, pageIndex + 1);
+      showToast(`Saved 300 DPI handwritten_page_${pageIndex + 1}.png`);
+    },
+    [hasText, parsedLines, lineOverrides, config, showToast]
+  );
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F4F5F7]">
+      {/* Strict 3-Zone Top Header */}
+      <TopHeader
+        activePresetId={activePresetId}
+        onSelectPreset={handleSelectPreset}
+        onExportPdf={handleExportPdf}
+        isExportingPdf={isExportingPdf}
+        hasPages={canvases.length > 0}
+      />
+
+      {/* Mobile Responsive View Switcher (< 1024px) */}
+      <div className="lg:hidden shrink-0 bg-white border-b border-[#E4E6EB] px-4 py-1.5 flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setMobilePane('controls')}
+          className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+            mobilePane === 'controls'
+              ? 'bg-[#1E3A8A] text-white'
+              : 'bg-[#F3F4F6] text-[#374151]'
+          }`}
+        >
+          Editor &amp; Style
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('preview')}
+          className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer font-mono tabular-nums ${
+            mobilePane === 'preview'
+              ? 'bg-[#1E3A8A] text-white'
+              : 'bg-[#F3F4F6] text-[#374151]'
+          }`}
+        >
+          Preview ({canvases.length})
+        </button>
+      </div>
+
+      {/* Main Split Studio Workspace */}
+      <main className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+        {/* Left Tabbed Inspector Sidebar */}
+        <aside
+          aria-label="Handwriting controls"
+          className={`${
+            mobilePane === 'controls' ? 'flex' : 'hidden'
+          } lg:flex flex-col w-full lg:w-[440px] xl:w-[468px] shrink-0 bg-white border-r border-[#E4E6EB] min-h-0`}
+        >
+          {/* Inspector Tabs */}
+          <div
+            role="tablist"
+            aria-label="Control categories"
+            className="grid grid-cols-4 border-b border-[#E4E6EB] bg-white shrink-0"
+          >
+            {INSPECTOR_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  role="tab"
+                  type="button"
+                  aria-selected={isActive}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative flex items-center justify-center gap-1.5 py-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1E3A8A]/40 ${
+                    isActive
+                      ? 'text-[#1E3A8A] font-semibold'
+                      : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#F9FAFB]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tab.label}</span>
+                  {isActive && (
+                    <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#1E3A8A]" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Active Tab Panel */}
+          <div className="flex-1 min-h-0 overflow-hidden">
+            {activeTab === 'content' && (
+              <ContentPanel
+                markdown={markdown}
+                onChangeMarkdown={setMarkdown}
+                inputMode={inputMode}
+                onChangeInputMode={setInputMode}
+                wordCount={wordCount}
+                lineCount={parsedLines.length}
+                onNotify={showToast}
+              />
+            )}
+
+            {activeTab === 'style' && (
+              <StylePanel
+                config={config}
+                onUpdateConfig={handleUpdateConfig}
+                onUploadCustomFont={handleUploadCustomFont}
+                onClearCustomFont={handleClearCustomFont}
+                onReseed={handleReseed}
+              />
+            )}
+
+            {activeTab === 'page' && (
+              <PagePanel
+                config={config}
+                onUpdateConfig={handleUpdateConfig}
+              />
+            )}
+
+            {activeTab === 'lines' && (
+              <LinesPanel
+                lines={parsedLines}
+                overrides={lineOverrides}
+                selectedLineIndex={selectedLineIndex}
+                config={config}
+                onSelectLine={setSelectedLineIndex}
+                onUpdateLineOverride={handleUpdateLineOverride}
+                onResetLineOverride={handleResetLineOverride}
+                onResetAllOverrides={handleResetAllOverrides}
+                onBatchApply={handleBatchApply}
+                onEditRawLine={handleEditRawLine}
+              />
+            )}
+          </div>
+        </aside>
+
+        {/* Right Live Multi-Page Canvas Desk */}
+        <div
+          className={`${
+            mobilePane === 'preview' ? 'flex' : 'hidden'
+          } lg:flex flex-1 min-w-0 min-h-0`}
+        >
+          <PreviewDesk
+            canvases={canvases}
+            pagesMeta={pagesMeta}
+            isRendering={isRendering}
+            hasText={hasText}
+            activePresetId={activePresetId}
+            onSelectPreset={handleSelectPreset}
+            onReseed={handleReseed}
+            onDownloadPng={handleDownloadPng}
+            onLoadSample={() => {
+              setMarkdown(DEFAULT_MARKDOWN);
+              showToast('Loaded bilingual sample document');
+            }}
+          />
+        </div>
+      </main>
+
+      {/* Non-blocking Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-lg bg-[#111827] text-white text-xs font-medium shadow-lg border border-white/10"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
