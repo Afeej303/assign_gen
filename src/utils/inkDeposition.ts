@@ -115,13 +115,10 @@ export function createContinuousPressureModel(
   };
 }
 
-// Physical ballpoint shape-deposition tendencies:
-// Closed loops / multi-turn crossings slow the tungsten ball -> slightly fuller ink contact;
-// Quick straight stems & open narrow strokes move faster -> slightly lighter ink film.
-const DENSE_TURN_LATIN = new Set(
-  'eagmwskxftdbpqBRMWGQ&8690@#%'.split('')
-);
-const FAST_OPEN_LATIN = new Set('lircvjnuyt17-/\\'.split(''));
+// Very subtle physical ballpoint shape tendencies (strictly secondary to session state;
+// identical letters must vary freely across occurrences based on writing conditions).
+const DENSE_TURN_LATIN = new Set('eagmwskxftdbpqBRMWGQ&8690'.split(''));
+const FAST_OPEN_LATIN = new Set('lircvjnu17-/\\'.split(''));
 const FIRM_PUNCTUATION = new Set('.,;:!?'.split(''));
 const DENSE_ARABIC_RE = /[عغفقمهةضصطظكش]/;
 const FAST_ARABIC_ONLY_RE = /^[\u0621-\u0625\u0627\u062F-\u0632\u0648\u064B-\u065F\u0670]+$/;
@@ -129,19 +126,19 @@ const FAST_ARABIC_ONLY_RE = /^[\u0621-\u0625\u0627\u062F-\u0632\u0648\u064B-\u06
 function getGlyphShapeInkBias(token: string): number {
   if (!token) return 0;
   if (token.length === 1) {
-    if (DENSE_TURN_LATIN.has(token)) return 0.26;
-    if (FAST_OPEN_LATIN.has(token)) return -0.24;
-    if (FIRM_PUNCTUATION.has(token)) return 0.2;
-    if (token >= 'A' && token <= 'Z') return 0.16;
-    if (FAST_ARABIC_ONLY_RE.test(token)) return -0.2;
-    if (DENSE_ARABIC_RE.test(token)) return 0.18;
+    if (DENSE_TURN_LATIN.has(token)) return 0.08;
+    if (FAST_OPEN_LATIN.has(token)) return -0.07;
+    if (FIRM_PUNCTUATION.has(token)) return 0.08;
+    if (token >= 'A' && token <= 'Z') return 0.05;
+    if (FAST_ARABIC_ONLY_RE.test(token)) return -0.06;
+    if (DENSE_ARABIC_RE.test(token)) return 0.06;
     return 0;
   }
 
-  // Arabic connected cluster (rasm) shape tendency
-  if (FAST_ARABIC_ONLY_RE.test(token)) return -0.2;
-  if (DENSE_ARABIC_RE.test(token)) return 0.16;
-  return token.length >= 4 ? 0.08 : -0.05;
+  // Subtle Arabic connected-cluster shape hint
+  if (FAST_ARABIC_ONLY_RE.test(token)) return -0.06;
+  if (DENSE_ARABIC_RE.test(token)) return 0.05;
+  return 0;
 }
 
 export interface GlyphInkSample {
@@ -159,14 +156,16 @@ export interface GlyphInkSessionOptions {
 }
 
 /**
- * Correlated per-glyph / per-cluster ink-density writing-session model.
+ * Correlated writing-session ink-density model.
  *
- * Combines five physical influences instead of independent per-character randomness:
+ * Density variation arises primarily from simulated writing conditions rather than
+ * hardcoded character identities or forced adjacent alternation:
  * 1. Slowly varying baseline pressure wave across the line.
- * 2. Smoothly drifting word-level rhythm tendency.
- * 3. AR(1) correlated local pen-contact state between neighboring glyphs.
- * 4. Physical letter-shape ink deposition bias (closed loops/crossings vs fast stems).
- * 5. Sequence start/end pen contact & occasional fast ball-glide lighter letter.
+ * 2. Smoothly drifting word-level writing rhythm.
+ * 3. Correlated AR(1) local pen-contact state (consecutive letters can naturally
+ *    share similar density, while repeated letters differ across occurrences).
+ * 4. Gentle pen-down / pen-lift sequence dynamics & occasional natural light glide.
+ * 5. Minimal physical shape hint (capped strictly to a minor secondary factor).
  */
 export function createGlyphInkSessionModel(
   lineSeed: number,
@@ -175,13 +174,13 @@ export function createGlyphInkSessionModel(
   const rng = createSeededRng(lineSeed + 4219);
   const linePressureAt = createContinuousPressureModel(lineSeed);
 
-  const rho = options.isCursiveConnected ? 0.36 : 0.22;
+  // Correlated persistence: consecutive glyphs naturally flow together rather than alternating
+  const rho = options.isCursiveConnected ? 0.48 : 0.36;
   const innovScale = Math.sqrt(1 - rho * rho);
 
   let lastWordId = -1;
   let wordTendency = bellRandom(rng) * 0.55;
   let localState = bellRandom(rng) * 0.45;
-  let prevDensity = 0;
   let lastWasGlideDip = false;
 
   return {
@@ -194,7 +193,7 @@ export function createGlyphInkSessionModel(
       isWordEnd: boolean;
     }): GlyphInkSample {
       if (params.wordId !== lastWordId) {
-        wordTendency = wordTendency * 0.44 + bellRandom(rng) * 0.72;
+        wordTendency = wordTendency * 0.48 + bellRandom(rng) * 0.68;
         wordTendency = Math.max(-1, Math.min(1, wordTendency));
         lastWordId = params.wordId;
       }
@@ -204,44 +203,30 @@ export function createGlyphInkSessionModel(
 
       const shapeBias = getGlyphShapeInkBias(params.token);
 
-      // Natural sequence start (pen-down) and end (pen-lift) contact tendency
+      // Natural sequence start (pen-down) and end (pen-lift) contact dynamics
       let sequenceBias = 0;
       if (params.isWordStart) {
-        // Most word starts begin with firmer contact; occasionally (~15%) a dry ballpoint start
-        sequenceBias = rng() < 0.15 ? -0.28 : 0.22 + rng() * 0.12;
+        // Most word starts land with steady/slightly firmer contact; occasional dry ballpoint start
+        sequenceBias = rng() < 0.14 ? -0.22 : 0.14 + rng() * 0.12;
       } else if (params.isWordEnd) {
-        sequenceBias = -(0.2 + rng() * 0.16);
-      } else if (!lastWasGlideDip && rng() < 0.11) {
-        // Occasional natural quick-glide lighter letter mid-word
-        sequenceBias = -(0.22 + rng() * 0.14);
+        sequenceBias = -(0.14 + rng() * 0.14);
+      } else if (!lastWasGlideDip && rng() < 0.09) {
+        // Occasional natural quick-glide lighter stroke mid-word
+        sequenceBias = -(0.18 + rng() * 0.14);
         lastWasGlideDip = true;
       } else {
         lastWasGlideDip = false;
       }
 
-      const pressureWeight = 0.2 + options.pressureVariation * 0.26;
-      let raw =
+      const pressureWeight = 0.24 + options.pressureVariation * 0.28;
+      const raw =
         pressureSignal * pressureWeight +
-        wordTendency * 0.24 +
-        localState * 0.46 +
-        shapeBias * 0.3 +
-        sequenceBias * 0.42;
-
-      // Subtle anti-monotony separation so adjacent letters rarely stall at identical darkness
-      const deltaFromPrev = raw - prevDensity;
-      const minStep = options.isCursiveConnected ? 0.11 : 0.16;
-      if (Math.abs(deltaFromPrev) < minStep) {
-        const dir =
-          Math.abs(deltaFromPrev) > 0.005
-            ? Math.sign(deltaFromPrev)
-            : rng() < 0.5
-            ? 1
-            : -1;
-        raw += dir * (minStep - Math.abs(deltaFromPrev)) * 0.85;
-      }
+        wordTendency * 0.28 +
+        localState * 0.56 +
+        shapeBias * 0.15 +
+        sequenceBias * 0.34;
 
       const densityLevel = Math.max(-1, Math.min(1, raw));
-      prevDensity = densityLevel;
 
       return { densityLevel, pressureSignal };
     },

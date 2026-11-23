@@ -870,6 +870,32 @@ function drawBulletDot(
   ctx.restore();
 }
 
+/**
+ * Splits a Latin token into grapheme-safe base + combining-mark units so diacritics
+ * never detach from their base letters during print-font per-glyph rendering.
+ */
+function splitLatinGraphemes(word: string): string[] {
+  const units: string[] = [];
+  for (const ch of word) {
+    if (/[\u0300-\u036F]/.test(ch) && units.length > 0) {
+      units[units.length - 1] += ch;
+    } else {
+      units.push(ch);
+    }
+  }
+  return units;
+}
+
+/**
+ * Splits a connected cursive token strictly at non-joining punctuation boundaries
+ * (e.g. "Snell's" -> ["Snell", "'", "s"], "0.4%" -> ["0", ".", "4", "%"]) so every
+ * connected letter run stays 100% intact for OpenType shaping and cursive joins.
+ */
+function splitCursiveSegments(word: string): string[] {
+  const parts = word.match(/[A-Za-zÀ-ÖØ-öø-ÿ]+|[^A-Za-zÀ-ÖØ-öø-ÿ]+/g);
+  return parts && parts.length > 0 ? parts : [word];
+}
+
 function renderLtrVisualLine(
   ctx: CanvasRenderingContext2D,
   vl: WrappedVisualLine,
@@ -899,36 +925,6 @@ function renderLtrVisualLine(
   const fillRatio = vl.availableWidth > 0 ? vl.measuredWidth / vl.availableWidth : 0;
   const needsEdgeSqueeze = fillRatio > 0.74;
 
-  // Precompute word-internal progress, word ID, and sequence boundaries for correlated glyph ink
-  const fullText = vl.runs.map((r) => r.text).join('');
-  const charWordProgress = new Float32Array(fullText.length);
-  const charWordId = new Int32Array(fullText.length);
-  const charIsWordStart = new Uint8Array(fullText.length);
-  const charIsWordEnd = new Uint8Array(fullText.length);
-
-  let wIdx = 0;
-  let wordCounter = 0;
-  while (wIdx < fullText.length) {
-    if (/\s/.test(fullText[wIdx])) {
-      charWordProgress[wIdx] = 0.5;
-      charWordId[wIdx] = wordCounter;
-      wIdx++;
-      continue;
-    }
-    const wStart = wIdx;
-    while (wIdx < fullText.length && !/\s/.test(fullText[wIdx])) {
-      wIdx++;
-    }
-    const wLen = wIdx - wStart;
-    wordCounter++;
-    for (let k = 0; k < wLen; k++) {
-      charWordProgress[wStart + k] = wLen <= 1 ? 0.35 : k / (wLen - 1);
-      charWordId[wStart + k] = wordCounter;
-      if (k === 0) charIsWordStart[wStart + k] = 1;
-      if (k === wLen - 1 && wLen > 1) charIsWordEnd[wStart + k] = 1;
-    }
-  }
-
   if (vl.blockType === 'bullet' && vl.isFirstSubline) {
     drawBulletDot(
       ctx,
@@ -949,12 +945,16 @@ function renderLtrVisualLine(
   ctx.textBaseline = 'alphabetic';
 
   // Coordinated, natural student handwriting perturbation (never deliberately chaotic)
-  const maxRotRad = ((1.1 + vl.messiness * 1.7) * Math.PI) / 180;
-  const maxScaleJitter = 0.02 + vl.messiness * 0.026;
-  const maxCharY = 0.75 + vl.messiness * 1.25;
-  const maxKernJitter = 0.35 + vl.messiness * 0.9;
+  const maxCharRotRad = ((1.0 + vl.messiness * 1.6) * Math.PI) / 180;
+  const maxCharScale = 0.018 + vl.messiness * 0.022;
+  const maxCharY = 0.7 + vl.messiness * 1.15;
+  const maxKernJitter = 0.16 + vl.messiness * 0.42;
 
-  let globalCharIdx = 0;
+  const maxWordRotRad = ((0.85 + vl.messiness * 1.35) * Math.PI) / 180;
+  const maxWordScale = 0.016 + vl.messiness * 0.02;
+  const maxWordY = 0.75 + vl.messiness * 1.25;
+
+  let wordIdCounter = 0;
 
   for (const run of vl.runs) {
     const emphasisMode: 'none' | 'bold' | 'heading' = run.bold
@@ -974,7 +974,7 @@ function renderLtrVisualLine(
 
     const primaryFont = buildCanvasFont(vl.fontFamily, vl.fontSize, cssWeight, run.italic);
     const variantFont =
-      vl.companionFamily && vl.companionScale
+      !isCursiveConnected && vl.companionFamily && vl.companionScale
         ? buildCanvasFont(
             vl.companionFamily,
             vl.fontSize * vl.companionScale,
@@ -988,13 +988,10 @@ function renderLtrVisualLine(
     const startProgress = Math.max(0, Math.min(1, (cursorX - startX) / vl.availableWidth));
     const runStartY = baseY + baselineDrift(startProgress);
 
-    for (let i = 0; i < run.text.length; i++) {
-      const ch = run.text[i];
-      const wordProg = charWordProgress[globalCharIdx] ?? 0.5;
-      const wordId = charWordId[globalCharIdx] ?? 0;
-      const isWordStart = charIsWordStart[globalCharIdx] === 1;
-      const isWordEnd = charIsWordEnd[globalCharIdx] === 1;
-      globalCharIdx++;
+    const tokens = run.text.split(/(\s+)/);
+
+    for (const token of tokens) {
+      if (!token) continue;
 
       const progress = Math.max(0, Math.min(1, (cursorX - startX) / vl.availableWidth));
       const edgeFactor =
@@ -1002,74 +999,208 @@ function renderLtrVisualLine(
           ? 1 - ((progress - 0.7) / 0.3) * (0.06 + vl.messiness * 0.05)
           : 1;
 
-      const useVariant =
-        variantFont !== null &&
-        VARIANT_CANDIDATE_CHARS.has(ch) &&
-        rng() < 0.14 + vl.messiness * 0.09;
-
-      ctx.font = useVariant && variantFont ? variantFont : primaryFont;
-      const charWidth = ctx.measureText(ch).width;
-
-      if (ch === ' ') {
-        const spaceJitter = (rng() * 2 - 1) * (0.65 + vl.messiness * 1.9);
-        const squeezedSpace = charWidth * (edgeFactor < 1 ? edgeFactor * 0.93 : 1);
-        cursorX += Math.max(charWidth * 0.66, squeezedSpace + spaceJitter);
+      if (/^\s+$/.test(token)) {
+        ctx.font = primaryFont;
+        const spaceWidth = ctx.measureText(token).width;
+        const spaceJitter = (rng() * 2 - 1) * (0.65 + vl.messiness * 1.75);
+        const squeezedSpace = spaceWidth * (edgeFactor < 1 ? edgeFactor * 0.93 : 1);
+        cursorX += Math.max(spaceWidth * 0.68, squeezedSpace + spaceJitter);
         continue;
       }
 
-      // Correlated per-letter ink density (primary realism cue; preserves glyph geometry)
-      const glyphSample = inkSession.nextGlyph({
-        token: ch,
-        lineProgress: progress,
-        wordProgress: wordProg,
-        wordId,
-        isWordStart,
-        isWordEnd,
-      });
+      wordIdCounter++;
+      ctx.font = primaryFont;
 
-      const inkStyle = resolveGlyphInkStyle(
-        rgb,
-        config.tool,
-        penProfile,
-        config.inkDensity,
-        config.letterInkVariation,
-        glyphSample.densityLevel
-      );
-      const fillStr = `rgba(${inkStyle.r}, ${inkStyle.g}, ${inkStyle.b}, ${inkStyle.alpha.toFixed(3)})`;
+      if (isCursiveConnected) {
+        // Shaping-safe path for connected cursive fonts:
+        // Keep complete cursive words intact so cursive joins, contextual alternates,
+        // ligatures, and natural font kerning are never broken.
+        const segments = splitCursiveSegments(token);
+        const tokenWidth = ctx.measureText(token).width;
+        const wordMidProg = Math.max(
+          0,
+          Math.min(1, (cursorX + tokenWidth * 0.5 - startX) / vl.availableWidth)
+        );
+        const sharedWordY = baseY + baselineDrift(wordMidProg) + (rng() * 2 - 1) * maxWordY;
+        const sharedWordAngle = (rng() * 2 - 1) * maxWordRotRad;
+        const sharedScaleJitterX = 1 + (rng() * 2 - 1) * maxWordScale;
+        const sharedScaleJitterY = 1 + (rng() * 2 - 1) * maxWordScale;
 
-      // Micro-restrained pressure coupling (±0.7% max — keeps physical stroke width untouched)
-      const pressureGeoScale = 1 + glyphSample.pressureSignal * vl.pressureVariation * 0.007;
+        let prevPrefixWidth = 0;
+        let prefixLen = 0;
 
-      const charJitterX = (rng() * 2 - 1) * (0.28 + vl.messiness * 0.8);
-      const charJitterY = (rng() * 2 - 1) * maxCharY;
-      const charAngle = (rng() * 2 - 1) * maxRotRad;
-      const scaleX = (1 + (rng() * 2 - 1) * maxScaleJitter) * edgeFactor * pressureGeoScale;
-      const scaleY = (1 + (rng() * 2 - 1) * maxScaleJitter) * pressureGeoScale;
-      const yAtCursor = baseY + baselineDrift(progress) + charJitterY;
+        for (let si = 0; si < segments.length; si++) {
+          const seg = segments[si];
+          prefixLen += seg.length;
+          const nextPrefixWidth =
+            si === segments.length - 1
+              ? tokenWidth
+              : ctx.measureText(token.slice(0, prefixLen)).width;
+          const segAdvance = Math.max(0, nextPrefixWidth - prevPrefixWidth);
+          prevPrefixWidth = nextPrefixWidth;
 
-      ctx.save();
-      ctx.translate(cursorX + charJitterX, yAtCursor);
-      ctx.rotate(charAngle);
-      ctx.scale(scaleX, scaleY);
+          const segProg = Math.max(
+            0,
+            Math.min(1, (cursorX + segAdvance * 0.5 - startX) / vl.availableWidth)
+          );
+          const segWordProg =
+            segments.length <= 1 ? 0.45 : si / (segments.length - 1);
 
-      drawPenStrokeWithStyle(
-        ctx,
-        ch,
-        0,
-        0,
-        fillStr,
-        inkStyle,
-        config.tool,
-        penProfile,
-        emphasisMode,
-        needsRestrainedStrokePass,
-        rng
-      );
+          const sample = inkSession.nextGlyph({
+            token: seg,
+            lineProgress: segProg,
+            wordProgress: segWordProg,
+            wordId: wordIdCounter,
+            isWordStart: si === 0,
+            isWordEnd: si === segments.length - 1,
+          });
 
-      ctx.restore();
+          const inkStyle = resolveGlyphInkStyle(
+            rgb,
+            config.tool,
+            penProfile,
+            config.inkDensity,
+            config.letterInkVariation,
+            sample.densityLevel
+          );
+          const fillStr = `rgba(${inkStyle.r}, ${inkStyle.g}, ${inkStyle.b}, ${inkStyle.alpha.toFixed(3)})`;
 
-      const kerningDrift = (rng() * 2 - 1) * maxKernJitter;
-      cursorX += charWidth * scaleX + kerningDrift;
+          const pressureGeoScale =
+            1 + sample.pressureSignal * vl.pressureVariation * 0.006;
+          const scaleX = sharedScaleJitterX * edgeFactor * pressureGeoScale;
+          const scaleY = sharedScaleJitterY * pressureGeoScale;
+
+          ctx.save();
+          ctx.translate(cursorX, sharedWordY);
+          ctx.rotate(sharedWordAngle);
+          ctx.scale(scaleX, scaleY);
+
+          drawPenStrokeWithStyle(
+            ctx,
+            seg,
+            0,
+            0,
+            fillStr,
+            inkStyle,
+            config.tool,
+            penProfile,
+            emphasisMode,
+            needsRestrainedStrokePass,
+            rng
+          );
+
+          ctx.restore();
+
+          cursorX += segAdvance * scaleX;
+        }
+        continue;
+      }
+
+      // Shaping-aware print / semi-connected Latin path:
+      // Measure cumulative prefix widths on the intact word so natural font kerning
+      // pairs (Wa, To, Av, fi, etc.) and total word width match layout wrap metrics.
+      const graphemes = splitLatinGraphemes(token);
+      const wordFullWidth = ctx.measureText(token).width;
+      const advances = new Float32Array(graphemes.length);
+      let accumPrefix = '';
+      let prevW = 0;
+
+      for (let gi = 0; gi < graphemes.length; gi++) {
+        accumPrefix += graphemes[gi];
+        const nextW =
+          gi === graphemes.length - 1
+            ? wordFullWidth
+            : ctx.measureText(accumPrefix).width;
+        advances[gi] = Math.max(0.5, nextW - prevW);
+        prevW = nextW;
+      }
+
+      for (let gi = 0; gi < graphemes.length; gi++) {
+        const ch = graphemes[gi];
+        const naturalAdvance = advances[gi];
+        const charProgress = Math.max(
+          0,
+          Math.min(1, (cursorX - startX) / vl.availableWidth)
+        );
+        const wordProg = graphemes.length <= 1 ? 0.35 : gi / (graphemes.length - 1);
+
+        const useVariant =
+          variantFont !== null &&
+          ch.length === 1 &&
+          VARIANT_CANDIDATE_CHARS.has(ch) &&
+          rng() < 0.14 + vl.messiness * 0.09;
+
+        const activeFont = useVariant && variantFont ? variantFont : primaryFont;
+        ctx.font = activeFont;
+
+        // If a companion variant glyph is used, center it cleanly inside the natural kerning slot
+        let variantOffsetX = 0;
+        if (useVariant && variantFont) {
+          const variantW = ctx.measureText(ch).width;
+          variantOffsetX = Math.max(
+            -naturalAdvance * 0.15,
+            Math.min(naturalAdvance * 0.15, (naturalAdvance - variantW) * 0.5)
+          );
+        }
+
+        const glyphSample = inkSession.nextGlyph({
+          token: ch,
+          lineProgress: charProgress,
+          wordProgress: wordProg,
+          wordId: wordIdCounter,
+          isWordStart: gi === 0,
+          isWordEnd: gi === graphemes.length - 1 && graphemes.length > 1,
+        });
+
+        const inkStyle = resolveGlyphInkStyle(
+          rgb,
+          config.tool,
+          penProfile,
+          config.inkDensity,
+          config.letterInkVariation,
+          glyphSample.densityLevel
+        );
+        const fillStr = `rgba(${inkStyle.r}, ${inkStyle.g}, ${inkStyle.b}, ${inkStyle.alpha.toFixed(3)})`;
+
+        // Micro-restrained pressure coupling (±0.6% max — preserves physical stroke width)
+        const pressureGeoScale =
+          1 + glyphSample.pressureSignal * vl.pressureVariation * 0.006;
+
+        const charJitterX = (rng() * 2 - 1) * (0.18 + vl.messiness * 0.55);
+        const charJitterY = (rng() * 2 - 1) * maxCharY;
+        const charAngle = (rng() * 2 - 1) * maxCharRotRad;
+        const scaleX = (1 + (rng() * 2 - 1) * maxCharScale) * edgeFactor * pressureGeoScale;
+        const scaleY = (1 + (rng() * 2 - 1) * maxCharScale) * pressureGeoScale;
+        const yAtCursor = baseY + baselineDrift(charProgress) + charJitterY;
+
+        // Pivot rotation & micro-scaling around the glyph's horizontal midpoint so natural
+        // kerning spacing between neighboring letters never drifts or collides.
+        const pivotX = naturalAdvance * 0.5;
+
+        ctx.save();
+        ctx.translate(cursorX + pivotX + charJitterX, yAtCursor);
+        ctx.rotate(charAngle);
+        ctx.scale(scaleX, scaleY);
+
+        drawPenStrokeWithStyle(
+          ctx,
+          ch,
+          -pivotX + variantOffsetX,
+          0,
+          fillStr,
+          inkStyle,
+          config.tool,
+          penProfile,
+          emphasisMode,
+          needsRestrainedStrokePass,
+          rng
+        );
+
+        ctx.restore();
+
+        const kerningDrift = (rng() * 2 - 1) * maxKernJitter;
+        cursorX += naturalAdvance * edgeFactor + kerningDrift;
+      }
     }
 
     if (run.underline && run.text.trim().length > 0) {
@@ -1098,9 +1229,13 @@ function renderLtrVisualLine(
 /**
  * Arabic / RTL shaping-safe renderer:
  * Always draws complete connected Arabic words intact via a single fillText call so
- * contextual forms, Ruqaa/Naskh ligatures, and diacritics are 100% preserved, while
- * applying correlated cluster-level ink density variation through a smooth horizontal
- * CanvasGradient aligned to natural non-joining Arabic rasm boundaries.
+ * contextual forms, Ruqaa/Naskh ligatures, diacritics, and bidi ordering stay 100% exact.
+ *
+ * Ink density distribution:
+ * - Single connected Arabic cluster -> single coherent flat solid ink color (ZERO gradient fade).
+ * - Multi-cluster Arabic word (separated at natural non-joining letters ا د ذ ر ز و ة) ->
+ *   piecewise-constant flat color per connected cluster (zero horizontal fading inside any letter)
+ *   with restrained intra-word continuity so words stay cohesive.
  */
 function renderRtlVisualLine(
   ctx: CanvasRenderingContext2D,
@@ -1147,10 +1282,9 @@ function renderRtlVisualLine(
   ctx.textBaseline = 'alphabetic';
 
   let cursorX = rightEdge;
-  // Slightly more organic RTL word rhythm so handwritten Arabic breathes naturally on the line
-  const maxWordRotRad = ((1.05 + vl.messiness * 1.55) * Math.PI) / 180;
-  const maxWordScale = 0.02 + vl.messiness * 0.026;
-  const maxWordY = 0.95 + vl.messiness * 1.55;
+  const maxWordRotRad = ((1.0 + vl.messiness * 1.45) * Math.PI) / 180;
+  const maxWordScale = 0.018 + vl.messiness * 0.024;
+  const maxWordY = 0.9 + vl.messiness * 1.45;
 
   let wordIdCounter = 0;
 
@@ -1187,7 +1321,7 @@ function renderRtlVisualLine(
           : 1;
 
       if (/^\s+$/.test(word)) {
-        const spaceJitter = (rng() * 2 - 1) * (0.75 + vl.messiness * 1.9);
+        const spaceJitter = (rng() * 2 - 1) * (0.75 + vl.messiness * 1.85);
         cursorX -= Math.max(w * 0.68, w * edgeFactor + spaceJitter);
         continue;
       }
@@ -1195,7 +1329,21 @@ function renderRtlVisualLine(
       wordIdCounter++;
       const clusters = splitArabicNonJoiningClusters(word);
 
-      // Compute coherent cluster-level ink styles aligned to non-joining rasm spans
+      // Compute coherent word anchor density first so sub-word clusters stay visually unified
+      const wordMidProg = Math.max(
+        0,
+        Math.min(1, (rightEdge - (cursorX - w * 0.5)) / vl.availableWidth)
+      );
+      const wordAnchor = inkSession.nextGlyph({
+        token: word,
+        lineProgress: wordMidProg,
+        wordProgress: 0.45,
+        wordId: wordIdCounter,
+        isWordStart: true,
+        isWordEnd: clusters.length <= 1,
+      });
+
+      // Compute flat piecewise-constant styles aligned strictly to non-joining rasm spans
       const clusterStyles: Array<{
         startT: number;
         endT: number;
@@ -1217,14 +1365,24 @@ function renderRtlVisualLine(
           Math.min(1, (rightEdge - (cursorX - w * midT)) / vl.availableWidth)
         );
 
-        const sample = inkSession.nextGlyph({
-          token: cluster.text,
-          lineProgress: clusterLineProg,
-          wordProgress: midT,
-          wordId: wordIdCounter,
-          isWordStart: ci === 0,
-          isWordEnd: ci === clusters.length - 1 && clusters.length > 1,
-        });
+        const clusterSample =
+          ci === 0 && clusters.length === 1
+            ? wordAnchor
+            : inkSession.nextGlyph({
+                token: cluster.text,
+                lineProgress: clusterLineProg,
+                wordProgress: midT,
+                wordId: wordIdCounter,
+                isWordStart: ci === 0,
+                isWordEnd: ci === clusters.length - 1 && clusters.length > 1,
+              });
+
+        // Blend cluster density gently toward the word anchor so multi-cluster words stay
+        // cohesive and any overhanging Ruqaa swash never clashes at a cluster boundary.
+        const cohesiveDensity =
+          clusters.length <= 1
+            ? clusterSample.densityLevel
+            : wordAnchor.densityLevel * 0.45 + clusterSample.densityLevel * 0.55;
 
         const style = resolveGlyphInkStyle(
           rgb,
@@ -1232,14 +1390,14 @@ function renderRtlVisualLine(
           penProfile,
           config.inkDensity,
           config.letterInkVariation,
-          sample.densityLevel
+          cohesiveDensity
         );
 
         clusterStyles.push({
           startT: prevEndT,
           endT,
           style,
-          pressureSignal: sample.pressureSignal,
+          pressureSignal: clusterSample.pressureSignal,
         });
         prevEndT = endT;
       }
@@ -1258,61 +1416,33 @@ function renderRtlVisualLine(
         clusterStyles.reduce((acc, c) => acc + c.pressureSignal, 0) /
         Math.max(1, clusterStyles.length);
 
-      // Build shaping-safe horizontal fillStyle:
-      // - Single short cluster -> coherent flat rgba
-      // - Multi-cluster Arabic word (or long single cluster) -> smooth stepped linear gradient
-      //   across [0 .. -w] so fillText(word, 0, 0) runs ONCE with zero broken ligatures!
+      // Build shaping-safe flat fillStyle (NO artificial fading gradients inside any letter):
+      // - Single connected Arabic cluster -> single flat solid rgba
+      // - Multi-cluster Arabic word -> piecewise-constant step stops right at the non-joining
+      //   rasm boundaries so every connected cluster receives 100% flat coherent ink density
+      //   in a single intact fillText(word, 0, 0) call.
       let wordFill: string | CanvasGradient = `rgba(${primaryStyle.r}, ${primaryStyle.g}, ${primaryStyle.b}, ${primaryStyle.alpha.toFixed(3)})`;
 
-      if (w > 8 && config.letterInkVariation > 0.02) {
-        if (clusterStyles.length >= 2) {
-          const grad = ctx.createLinearGradient(0, 0, -w, 0);
-          for (let ci = 0; ci < clusterStyles.length; ci++) {
-            const cs = clusterStyles[ci];
-            const rgba = `rgba(${cs.style.r}, ${cs.style.g}, ${cs.style.b}, ${cs.style.alpha.toFixed(3)})`;
-            const span = cs.endT - cs.startT;
-            const pad = Math.min(span * 0.16, 0.035);
-            const t0 = ci === 0 ? 0 : Math.min(1, Math.max(0, cs.startT + pad));
-            const t1 =
-              ci === clusterStyles.length - 1
-                ? 1
-                : Math.min(1, Math.max(t0, cs.endT - pad));
-            grad.addColorStop(t0, rgba);
-            grad.addColorStop(t1, rgba);
-          }
-          wordFill = grad;
-        } else if (word.length >= 5) {
-          // Gentle start-to-end correlated tonal drift across a long single connected Arabic cluster
-          const endSample = inkSession.nextGlyph({
-            token: word.slice(-2),
-            lineProgress: Math.max(0, Math.min(1, (rightEdge - (cursorX - w)) / vl.availableWidth)),
-            wordProgress: 0.92,
-            wordId: wordIdCounter,
-            isWordStart: false,
-            isWordEnd: true,
-          });
-          const endStyle = resolveGlyphInkStyle(
-            rgb,
-            config.tool,
-            penProfile,
-            config.inkDensity,
-            config.letterInkVariation * 0.72,
-            endSample.densityLevel
-          );
-          const grad = ctx.createLinearGradient(0, 0, -w, 0);
-          grad.addColorStop(
-            0,
-            `rgba(${primaryStyle.r}, ${primaryStyle.g}, ${primaryStyle.b}, ${primaryStyle.alpha.toFixed(3)})`
-          );
-          grad.addColorStop(
-            1,
-            `rgba(${endStyle.r}, ${endStyle.g}, ${endStyle.b}, ${endStyle.alpha.toFixed(3)})`
-          );
-          wordFill = grad;
+      if (w > 8 && config.letterInkVariation > 0.02 && clusterStyles.length >= 2) {
+        const grad = ctx.createLinearGradient(0, 0, -w, 0);
+        let lastOffset = 0;
+        for (let ci = 0; ci < clusterStyles.length; ci++) {
+          const cs = clusterStyles[ci];
+          const t0 = ci === 0 ? 0 : Math.max(lastOffset, Math.min(1, cs.startT));
+          const t1 =
+            ci === clusterStyles.length - 1
+              ? 1
+              : Math.max(t0, Math.min(1, cs.endT));
+          if (t1 <= t0 && ci < clusterStyles.length - 1) continue;
+          const rgba = `rgba(${cs.style.r}, ${cs.style.g}, ${cs.style.b}, ${cs.style.alpha.toFixed(3)})`;
+          grad.addColorStop(t0, rgba);
+          grad.addColorStop(t1, rgba);
+          lastOffset = t1;
         }
+        wordFill = grad;
       }
 
-      const pressureGeoScale = 1 + avgPressure * vl.pressureVariation * 0.007;
+      const pressureGeoScale = 1 + avgPressure * vl.pressureVariation * 0.006;
       const wordY = baseY + baselineDrift(progress) + (rng() * 2 - 1) * maxWordY;
       const wordAngle = (rng() * 2 - 1) * maxWordRotRad;
       const scaleX = (1 + (rng() * 2 - 1) * maxWordScale) * edgeFactor * pressureGeoScale;
