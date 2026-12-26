@@ -303,19 +303,339 @@ export function StylePanel({
         </div>
 
         {isMyHandwriting && (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-900">
-            <span>
-              Latin text uses scanned PNG glyphs with real advance widths, no warp/texture/rotation, and original ink color. Arabic stays unchanged.
-            </span>
-            {onOpenGlyphEditor && (
-              <button
-                type="button"
-                onClick={onOpenGlyphEditor}
-                className="shrink-0 rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-50 cursor-pointer"
+          <div className="space-y-3 rounded-lg border border-blue-200 bg-blue-50/60 p-3">
+            <div className="flex items-start justify-between gap-2 text-[11px] text-blue-950">
+              <span>
+                Centerline redraw with unified ink color, subtle smooth variation, per-word baseline offset, and varied word gaps. Arabic stays unchanged.
+              </span>
+              {onOpenGlyphEditor && (
+                <button
+                  type="button"
+                  onClick={onOpenGlyphEditor}
+                  className="shrink-0 rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-50 cursor-pointer"
+                >
+                  Edit glyphs
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="slider-mh-stroke-width" className="font-medium text-slate-800">
+                      Stroke Width
+                    </label>
+                    <span className="font-mono tabular-nums text-slate-700">
+                      {(config.myHandwritingStrokeWidth ?? 7).toFixed(1)} px
+                    </span>
+                  </div>
+                  <input
+                    id="slider-mh-stroke-width"
+                    type="range"
+                    min={2.5}
+                    max={14}
+                    step={0.1}
+                    value={config.myHandwritingStrokeWidth ?? 7}
+                    onChange={(e) => {
+                      const nextW = parseFloat(e.target.value);
+                      onUpdateConfig({
+                        myHandwritingStrokeWidth: nextW,
+                        myHandwritingStrokeToORatio: Math.round((nextW / 61.13) * 1000) / 1000,
+                      });
+                    }}
+                    className="studio-slider"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="input-mh-o-ratio" className="font-medium text-slate-800">
+                      Stroke / &ldquo;o&rdquo; Ratio
+                    </label>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      o≈61px
+                    </span>
+                  </div>
+                  <input
+                    id="input-mh-o-ratio"
+                    type="number"
+                    min={0.04}
+                    max={0.25}
+                    step={0.005}
+                    value={config.myHandwritingStrokeToORatio ?? 0.115}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      if (!Number.isFinite(val)) return;
+                      const clamped = Math.max(0.04, Math.min(0.25, val));
+                      const nextW = Math.round(clamped * 61.13 * 10) / 10;
+                      onUpdateConfig({
+                        myHandwritingStrokeToORatio: clamped,
+                        myHandwritingStrokeWidth: Math.max(2.5, Math.min(14, nextW)),
+                      });
+                    }}
+                    className="w-full rounded-md border border-blue-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="slider-mh-smoothing" className="font-medium text-slate-800">
+                      Smoothing
+                    </label>
+                    <span className="font-mono tabular-nums text-slate-700">
+                      {Math.round((config.myHandwritingSmoothing ?? 0.45) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="slider-mh-smoothing"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={config.myHandwritingSmoothing ?? 0.45}
+                    onChange={(e) =>
+                      onUpdateConfig({ myHandwritingSmoothing: parseFloat(e.target.value) })
+                    }
+                    className="studio-slider"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="slider-mh-pressure" className="font-medium text-slate-800">
+                      Pressure Strength
+                    </label>
+                    <span className="font-mono tabular-nums text-slate-700">
+                      {Math.round((config.myHandwritingPressureStrength ?? 0.5) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="slider-mh-pressure"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={config.myHandwritingPressureStrength ?? 0.5}
+                    onChange={(e) =>
+                      onUpdateConfig({ myHandwritingPressureStrength: parseFloat(e.target.value) })
+                    }
+                    className="studio-slider"
+                  />
+                </div>
+              </div>
+            </div>
+            <p className="text-[10px] text-slate-600">
+              Smooths pixel kinks while keeping corners/loops. Pressure adds heavier downstrokes, start &amp; turn pools, and open-end tapers.
+            </p>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <label
+                htmlFor="toggle-mh-taper"
+                className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800"
               >
-                Edit glyphs
-              </button>
-            )}
+                <input
+                  id="toggle-mh-taper"
+                  type="checkbox"
+                  checked={config.myHandwritingTaperEnabled ?? true}
+                  onChange={(e) => onUpdateConfig({ myHandwritingTaperEnabled: e.target.checked })}
+                  className="accent-blue-700"
+                />
+                Taper open stroke exits
+              </label>
+              <span className="font-mono text-[10px] text-slate-500">exits only · no dots/joins</span>
+            </div>
+
+            <div className="border-t border-blue-200/70 pt-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-800">Spacing Mode</span>
+                <div className="inline-flex overflow-hidden rounded-md border border-blue-200 bg-white text-[10px]">
+                  <button
+                    type="button"
+                    id="btn-mh-spacing-ink"
+                    onClick={() => onUpdateConfig({ myHandwritingInkSpacing: true })}
+                    className={`px-2 py-1 font-medium transition cursor-pointer ${
+                      (config.myHandwritingInkSpacing ?? true)
+                        ? 'bg-blue-700 text-white'
+                        : 'text-slate-600 hover:bg-blue-50'
+                    }`}
+                  >
+                    Ink distance
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-mh-spacing-old"
+                    onClick={() => onUpdateConfig({ myHandwritingInkSpacing: false })}
+                    className={`px-2 py-1 font-medium transition cursor-pointer ${
+                      !(config.myHandwritingInkSpacing ?? true)
+                        ? 'bg-slate-800 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    Old metrics
+                  </button>
+                </div>
+              </div>
+
+              {(config.myHandwritingInkSpacing ?? true) ? (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <label htmlFor="slider-mh-letter-gap" className="font-medium text-slate-800">
+                          Letter Gap
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-700">
+                          {(config.myHandwritingLetterGap ?? 0.15).toFixed(2)}×o
+                        </span>
+                      </div>
+                      <input
+                        id="slider-mh-letter-gap"
+                        type="range"
+                        min={0.04}
+                        max={0.4}
+                        step={0.01}
+                        value={config.myHandwritingLetterGap ?? 0.15}
+                        onChange={(e) =>
+                          onUpdateConfig({ myHandwritingLetterGap: parseFloat(e.target.value) })
+                        }
+                        className="studio-slider"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <label htmlFor="slider-mh-letter-var" className="font-medium text-slate-800">
+                          Letter Variation
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-700">
+                          ±{Math.round((config.myHandwritingLetterGapVariation ?? 0.2) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="slider-mh-letter-var"
+                        type="range"
+                        min={0}
+                        max={0.8}
+                        step={0.02}
+                        value={config.myHandwritingLetterGapVariation ?? 0.2}
+                        onChange={(e) =>
+                          onUpdateConfig({
+                            myHandwritingLetterGapVariation: parseFloat(e.target.value),
+                          })
+                        }
+                        className="studio-slider"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <label htmlFor="slider-mh-word-gap" className="font-medium text-slate-800">
+                          Word Gap
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-700">
+                          {(config.myHandwritingWordGapRatio ?? 0.65).toFixed(2)}×o
+                        </span>
+                      </div>
+                      <input
+                        id="slider-mh-word-gap"
+                        type="range"
+                        min={0.35}
+                        max={1.4}
+                        step={0.02}
+                        value={config.myHandwritingWordGapRatio ?? 0.65}
+                        onChange={(e) =>
+                          onUpdateConfig({ myHandwritingWordGapRatio: parseFloat(e.target.value) })
+                        }
+                        className="studio-slider"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <label htmlFor="slider-mh-gap-var" className="font-medium text-slate-800">
+                          Word Variation
+                        </label>
+                        <span className="font-mono tabular-nums text-slate-700">
+                          ±{Math.round((config.myHandwritingWordGapVariation ?? 0.22) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="slider-mh-gap-var"
+                        type="range"
+                        min={0}
+                        max={0.8}
+                        step={0.02}
+                        value={config.myHandwritingWordGapVariation ?? 0.22}
+                        onChange={(e) =>
+                          onUpdateConfig({
+                            myHandwritingWordGapVariation: parseFloat(e.target.value),
+                          })
+                        }
+                        className="studio-slider"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-600">
+                    Measured row-by-row between ink edges (o≈65px wide). Minimum gap prevents overlap and caps tucking under t, f, and T crossbars.
+                  </p>
+                </>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="slider-mh-gap-base" className="font-medium text-slate-800">
+                        Word Gap Base
+                      </label>
+                      <span className="font-mono tabular-nums text-slate-700">
+                        {config.myHandwritingWordGapBase ?? 44}px
+                      </span>
+                    </div>
+                    <input
+                      id="slider-mh-gap-base"
+                      type="range"
+                      min={16}
+                      max={96}
+                      step={2}
+                      value={config.myHandwritingWordGapBase ?? 44}
+                      onChange={(e) =>
+                        onUpdateConfig({ myHandwritingWordGapBase: parseInt(e.target.value, 10) })
+                      }
+                      className="studio-slider"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="slider-mh-gap-var" className="font-medium text-slate-800">
+                        Word Variation
+                      </label>
+                      <span className="font-mono tabular-nums text-slate-700">
+                        ±{Math.round((config.myHandwritingWordGapVariation ?? 0.22) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      id="slider-mh-gap-var"
+                      type="range"
+                      min={0}
+                      max={0.8}
+                      step={0.02}
+                      value={config.myHandwritingWordGapVariation ?? 0.22}
+                      onChange={(e) =>
+                        onUpdateConfig({
+                          myHandwritingWordGapVariation: parseFloat(e.target.value),
+                        })
+                      }
+                      className="studio-slider"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </section>
@@ -683,7 +1003,7 @@ export function StylePanel({
             </span>
             <span className="block text-[11px] text-[#6B7280]">
               {isMyHandwriting
-                ? 'Disabled so scanned PNG ink stays exactly as scanned.'
+                ? 'Disabled — My Handwriting uses its own subtle smooth intra-stroke variation.'
                 : 'Adds fine ballpoint grain and subtle darkness variation inside Latin letter strokes in the chosen ink color. Arabic unchanged.'}
             </span>
           </div>

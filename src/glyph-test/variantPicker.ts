@@ -7,6 +7,8 @@ import type {
 } from './types';
 
 export const GLYPH_OVERRIDES_STORAGE_KEY = 'glyph_test_metrics_overrides_v1';
+export const GLYPH_FALLBACKS_STORAGE_KEY = 'glyph_fallback_originals_v1';
+export const GLYPH_REVERSED_STROKES_STORAGE_KEY = 'glyph_reversed_strokes_v1';
 export const DEFAULT_GLYPH_SPACE_PX = 44;
 
 export function loadGlyphOverridesFromStorage(): MetricsOverrides {
@@ -23,6 +25,51 @@ export function loadGlyphOverridesFromStorage(): MetricsOverrides {
 export function saveGlyphOverridesToStorage(overrides: MetricsOverrides): void {
   try {
     localStorage.setItem(GLYPH_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function loadGlyphFallbacksFromStorage(): string[] {
+  try {
+    const raw = localStorage.getItem(GLYPH_FALLBACKS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveGlyphFallbacksToStorage(ids: string[]): void {
+  try {
+    localStorage.setItem(GLYPH_FALLBACKS_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function loadReversedStrokesFromStorage(): Record<string, number[]> {
+  try {
+    const raw = localStorage.getItem(GLYPH_REVERSED_STROKES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number[]> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (Array.isArray(v)) {
+        out[k] = v.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveReversedStrokesToStorage(map: Record<string, number[]>): void {
+  try {
+    localStorage.setItem(GLYPH_REVERSED_STROKES_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota / privacy mode errors
   }

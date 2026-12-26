@@ -7,6 +7,17 @@ import {
   getEffectiveMetrics,
   pickNonRepeatingVariant,
 } from '../glyph-test/variantPicker';
+import {
+  computeMeanNormalizedOWidth,
+  computePairInkAdvanceNorm,
+  DEFAULT_CENTERLINE_PRESSURE,
+  DEFAULT_CENTERLINE_SMOOTHING,
+  DEFAULT_CENTERLINE_WIDTH_PX,
+  DEFAULT_TAPER_ENABLED,
+  getCenterlineGlyphCanvas,
+  getGlyphInkProfile,
+  type GlyphInkProfile,
+} from '../glyph-test/centerlineEngine';
 import type { GlyphEntry, GlyphMetrics, LoadedGlyphData, SheetInfo } from '../glyph-test/types';
 import {
   applyBallpointInkTexture,
@@ -219,9 +230,16 @@ interface PlacedRenderGlyph {
   x: number;
   advance: number;
   underline: boolean;
+  wordOffsetY: number;
+  tintSlot: number;
   glyph?: GlyphEntry;
   sheet?: SheetInfo;
   metrics?: GlyphMetrics;
+  /** True when x already includes exact ink-distance positioning (no leftOffset added) */
+  usesInkDrawX?: boolean;
+  /** Ink bounding edges relative to line startX (used for crisp underlines in ink-distance mode) */
+  inkLeftX?: number;
+  inkRightX?: number;
 }
 
 interface GlyphVisualLineData {
@@ -345,9 +363,42 @@ function wrapGlyphRunsForLine(
   );
   const bulletIndent = line.blockType === 'bullet' ? Math.max(34, fontSize * 1.02) : 0;
   const maxWidth = Math.max(220, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent);
-  const { manifest, overrides } = glyphCtx.data;
+  const { manifest, overrides, images, centerlines, fallbackIds, reversedStrokes } = glyphCtx.data;
   const glyphScale = (fontSize * 0.72) / manifest.commonCapHeightPx;
-  const baseSpacePx = DEFAULT_GLYPH_SPACE_PX * glyphScale;
+  const useInkSpacing = config.myHandwritingInkSpacing ?? true;
+  const meanOWidthNorm = computeMeanNormalizedOWidth(manifest);
+  const baseStrokeWidth = Math.max(
+    2.5,
+    Math.min(14.0, config.myHandwritingStrokeWidth ?? DEFAULT_CENTERLINE_WIDTH_PX)
+  );
+  const smoothing = Math.max(
+    0,
+    Math.min(1, config.myHandwritingSmoothing ?? DEFAULT_CENTERLINE_SMOOTHING)
+  );
+  const pressureStrength = Math.max(
+    0,
+    Math.min(1, config.myHandwritingPressureStrength ?? DEFAULT_CENTERLINE_PRESSURE)
+  );
+  const taperEnabled = config.myHandwritingTaperEnabled ?? DEFAULT_TAPER_ENABLED;
+
+  // Ink-distance spacing parameters (relative to mean normalized "o" width)
+  const targetLetterGapNorm =
+    Math.max(0.02, Math.min(0.45, config.myHandwritingLetterGap ?? 0.15)) * meanOWidthNorm;
+  const letterGapVariation = Math.max(
+    0,
+    Math.min(0.8, config.myHandwritingLetterGapVariation ?? 0.2)
+  );
+  const minLetterGapNorm = Math.max(3.5, targetLetterGapNorm * 0.42);
+
+  const wordGapVariation = Math.max(0, Math.min(0.8, config.myHandwritingWordGapVariation ?? 0.22));
+  const targetWordGapNorm =
+    Math.max(0.3, Math.min(1.5, config.myHandwritingWordGapRatio ?? 0.65)) * meanOWidthNorm;
+  const minWordGapNorm = Math.max(targetLetterGapNorm * 2.2, meanOWidthNorm * 0.28);
+
+  // Old metrics spacing parameters (preserved behind toggle for side-by-side comparison)
+  const wordGapBase = config.myHandwritingWordGapBase ?? DEFAULT_GLYPH_SPACE_PX;
+  const baseSpacePx = wordGapBase * glyphScale;
+  const inkColor = override?.inkColor ?? config.inkColor;
 
   if (line.blockType === 'blank' || line.runs.length === 0) {
     return [
@@ -363,7 +414,7 @@ function wrapGlyphRunsForLine(
         runs: [],
         messiness: 0,
         pressureVariation: 0,
-        inkColor: config.inkColor,
+        inkColor,
         measuredWidth: 0,
         availableWidth: maxWidth,
       },
@@ -398,37 +449,119 @@ function wrapGlyphRunsForLine(
     }
   }
 
-  const measureChar = (ch: string): { kind: 'space' | 'glyph' | 'missing'; advance: number; glyph?: GlyphEntry; sheet?: SheetInfo; metrics?: GlyphMetrics } => {
-    if (ch === ' ' || ch === '\t') {
-      return { kind: 'space', advance: ch === '\t' ? baseSpacePx * 2.5 : baseSpacePx };
+  const measureLegacySpaceGap = (chars: CharEntry[]): number => {
+    const unitCount = chars.reduce((sum, c) => sum + (c.char === '\t' ? 2.5 : 1), 0);
+    const jitter = (glyphCtx.rng() * 2 - 1) * wordGapVariation;
+    const factor = Math.max(0.45, 1 + jitter);
+    return baseSpacePx * unitCount * factor;
+  };
+
+  const measureInkWordGapNorm = (chars: CharEntry[]): number => {
+    const unitCount = chars.reduce((sum, c) => sum + (c.char === '\t' ? 2.5 : 1), 0);
+    const jitter = (glyphCtx.rng() * 2 - 1) * wordGapVariation;
+    return Math.max(minWordGapNorm * unitCount, targetWordGapNorm * unitCount * (1 + jitter));
+  };
+
+  const buildSyntheticProfile = (widthNorm: number): GlyphInkProfile => {
+    const binPx = 2;
+    const minY = -160;
+    const rows = Math.ceil((100 - minY) / binPx);
+    const left = new Float32Array(rows);
+    const right = new Float32Array(rows);
+    left.fill(Infinity);
+    right.fill(-Infinity);
+    const topBin = Math.max(0, Math.floor((-manifest.commonCapHeightPx - minY) / binPx));
+    const botBin = Math.min(rows - 1, Math.floor((0 - minY) / binPx));
+    for (let b = topBin; b <= botBin; b++) {
+      left[b] = 0;
+      right[b] = widthNorm;
     }
+    return {
+      binPx,
+      minY,
+      rows,
+      left,
+      right,
+      minInkX: 0,
+      maxInkX: widthNorm,
+      hasInk: true,
+    };
+  };
+
+  const measureNonSpaceChar = (
+    ch: string
+  ): {
+    kind: 'glyph' | 'missing';
+    advance: number;
+    tintSlot: number;
+    glyph?: GlyphEntry;
+    sheet?: SheetInfo;
+    metrics?: GlyphMetrics;
+    profile?: GlyphInkProfile;
+  } => {
     const picked = pickNonRepeatingVariant(
       ch,
       glyphCtx.variantMap,
       glyphCtx.lastVariantByChar,
       glyphCtx.rng
     );
+    const tintSlot = Math.floor(glyphCtx.rng() * 4);
     if (!picked) {
       glyphCtx.missingChars.add(ch);
-      return { kind: 'missing', advance: manifest.commonCapHeightPx * 0.45 * glyphScale };
+      const missingW = manifest.commonCapHeightPx * 0.45;
+      return {
+        kind: 'missing',
+        advance: missingW * glyphScale,
+        tintSlot,
+        profile: useInkSpacing ? buildSyntheticProfile(missingW) : undefined,
+      };
     }
     const sheet = manifest.sheets[picked.sheetId];
-    const sheetScale = (sheet?.commonScaleFactor ?? 1) * glyphScale;
+    const sheetScaleFactor = sheet?.commonScaleFactor ?? 1;
+    const sheetScale = sheetScaleFactor * glyphScale;
     const metrics = getEffectiveMetrics(picked, overrides);
     const step = (metrics.leftOffset + metrics.advanceWidth + metrics.rightOffset) * sheetScale;
+
+    let profile: GlyphInkProfile | undefined;
+    if (useInkSpacing) {
+      const img = images.get(picked.id);
+      const useOriginal = fallbackIds?.has(picked.id) ?? false;
+      profile = getGlyphInkProfile(
+        picked,
+        img,
+        metrics.baselineY,
+        sheetScaleFactor,
+        baseStrokeWidth / sheetScaleFactor,
+        smoothing,
+        pressureStrength,
+        centerlines,
+        useOriginal,
+        reversedStrokes,
+        taperEnabled
+      );
+    }
+
     return {
       kind: 'glyph',
       advance: Math.max(4 * glyphScale, step),
+      tintSlot,
       glyph: picked,
       sheet,
       metrics,
+      profile,
     };
   };
+
+  // Slight seeded vertical baseline offset shared across each whole word (not per letter)
+  const maxWordBaselineOffset = fontSize * 0.048;
 
   const wrappedLines: WrappedVisualLine[] = [];
   let lineItems: PlacedRenderGlyph[] = [];
   let lineChars: CharEntry[] = [];
   let cursorX = 0;
+  let lineInkEndNorm = 0;
+  let pendingSpaceChars: CharEntry[] | null = null;
+  let pendingSpaceGapNorm = 0;
 
   const flushLine = () => {
     while (lineItems.length > 0 && lineItems[lineItems.length - 1].kind === 'space') {
@@ -445,6 +578,9 @@ function wrapGlyphRunsForLine(
           underline: c.underline,
         }))
       );
+      const measuredWidth = useInkSpacing
+        ? Math.max(0, lineInkEndNorm * glyphScale)
+        : Math.max(0, cursorX);
       wrappedLines.push({
         sourceIndex: line.index,
         blockType: line.blockType,
@@ -457,8 +593,8 @@ function wrapGlyphRunsForLine(
         runs,
         messiness: 0,
         pressureVariation: 0,
-        inkColor: config.inkColor,
-        measuredWidth: Math.max(0, cursorX),
+        inkColor,
+        measuredWidth,
         availableWidth: maxWidth,
         glyphLine: {
           items: lineItems,
@@ -470,30 +606,85 @@ function wrapGlyphRunsForLine(
     lineItems = [];
     lineChars = [];
     cursorX = 0;
+    lineInkEndNorm = 0;
+    pendingSpaceChars = null;
+    pendingSpaceGapNorm = 0;
   };
 
   for (const token of tokens) {
-    if (token.isSpace && lineItems.length === 0) {
+    if (token.isSpace) {
+      if (lineItems.length === 0) continue;
+      if (useInkSpacing) {
+        const gapNorm = measureInkWordGapNorm(token.chars);
+        pendingSpaceChars = pendingSpaceChars ? pendingSpaceChars.concat(token.chars) : [...token.chars];
+        pendingSpaceGapNorm += gapNorm;
+        continue;
+      }
+      const gapWidth = measureLegacySpaceGap(token.chars);
+      if (cursorX + gapWidth > maxWidth) {
+        flushLine();
+        continue;
+      }
+      lineItems.push({
+        kind: 'space',
+        char: token.chars.map((c) => c.char).join(''),
+        x: cursorX,
+        advance: gapWidth,
+        underline: token.chars.every((c) => c.underline),
+        wordOffsetY: 0,
+        tintSlot: 0,
+      });
+      lineChars.push(...token.chars);
+      cursorX += gapWidth;
       continue;
     }
 
+    const wordOffsetY = (glyphCtx.rng() * 2 - 1) * maxWordBaselineOffset;
     const measured = token.chars.map((ce) => ({
       ce,
-      m: measureChar(ce.char),
+      m: measureNonSpaceChar(ce.char),
     }));
-    const tokenWidth = measured.reduce((sum, item) => sum + item.m.advance, 0);
 
-    if (!token.isSpace && tokenWidth > maxWidth && lineItems.length === 0) {
-      for (const item of measured) {
-        if (cursorX + item.m.advance > maxWidth && lineItems.length > 0) {
-          flushLine();
+    if (!useInkSpacing) {
+      // Exact legacy metrics spacing mode
+      const tokenWidth = measured.reduce((sum, item) => sum + item.m.advance, 0);
+
+      if (tokenWidth > maxWidth && lineItems.length === 0) {
+        for (const item of measured) {
+          if (cursorX + item.m.advance > maxWidth && lineItems.length > 0) {
+            flushLine();
+          }
+          lineItems.push({
+            kind: item.m.kind,
+            char: item.ce.char,
+            x: cursorX,
+            advance: item.m.advance,
+            underline: item.ce.underline,
+            wordOffsetY,
+            tintSlot: item.m.tintSlot,
+            glyph: item.m.glyph,
+            sheet: item.m.sheet,
+            metrics: item.m.metrics,
+          });
+          lineChars.push(item.ce);
+          cursorX += item.m.advance;
         }
+        continue;
+      }
+
+      if (cursorX + tokenWidth > maxWidth && lineItems.length > 0) {
+        flushLine();
+      }
+
+      for (const item of measured) {
         lineItems.push({
           kind: item.m.kind,
           char: item.ce.char,
           x: cursorX,
           advance: item.m.advance,
           underline: item.ce.underline,
+          wordOffsetY,
+          tintSlot: item.m.tintSlot,
           glyph: item.m.glyph,
           sheet: item.m.sheet,
           metrics: item.m.metrics,
@@ -504,24 +695,139 @@ function wrapGlyphRunsForLine(
       continue;
     }
 
-    if (cursorX + tokenWidth > maxWidth && lineItems.length > 0) {
-      flushLine();
-      if (token.isSpace) continue;
+    // New row-by-row ink-distance spacing mode
+    const relDrawXNorm: number[] = [];
+    let relMaxInkNorm = 0;
+    for (let i = 0; i < measured.length; i++) {
+      const prof = measured[i].m.profile!;
+      if (i === 0) {
+        relDrawXNorm.push(-prof.minInkX);
+        relMaxInkNorm = prof.maxInkX - prof.minInkX;
+      } else {
+        const prevItem = measured[i - 1];
+        const prevProf = prevItem.m.profile!;
+        const jitter = (glyphCtx.rng() * 2 - 1) * letterGapVariation;
+        const desiredGapNorm = Math.max(minLetterGapNorm, targetLetterGapNorm * (1 + jitter));
+        const delta = computePairInkAdvanceNorm(
+          prevItem.ce.char,
+          prevProf,
+          measured[i].ce.char,
+          prof,
+          desiredGapNorm,
+          meanOWidthNorm
+        );
+        const nextDrawX = relDrawXNorm[i - 1] + delta;
+        relDrawXNorm.push(nextDrawX);
+        const inkRight = nextDrawX + prof.maxInkX;
+        if (inkRight > relMaxInkNorm) relMaxInkNorm = inkRight;
+      }
     }
 
-    for (const item of measured) {
+    const tokenWidthPx = relMaxInkNorm * glyphScale;
+    const spacePx = pendingSpaceChars ? pendingSpaceGapNorm * glyphScale : 0;
+
+    if (tokenWidthPx > maxWidth && lineItems.length === 0) {
+      // Break an unusually long word character by character using exact ink spacing
+      pendingSpaceChars = null;
+      pendingSpaceGapNorm = 0;
+      let prevPlaced: { ch: string; drawXNorm: number; prof: GlyphInkProfile } | null = null;
+      for (let i = 0; i < measured.length; i++) {
+        const item = measured[i];
+        const prof = item.m.profile!;
+        let drawXNorm = -prof.minInkX;
+        if (prevPlaced) {
+          const jitter = (glyphCtx.rng() * 2 - 1) * letterGapVariation;
+          const desiredGapNorm = Math.max(minLetterGapNorm, targetLetterGapNorm * (1 + jitter));
+          drawXNorm =
+            prevPlaced.drawXNorm +
+            computePairInkAdvanceNorm(
+              prevPlaced.ch,
+              prevPlaced.prof,
+              item.ce.char,
+              prof,
+              desiredGapNorm,
+              meanOWidthNorm
+            );
+        }
+        const inkEndNorm = drawXNorm + prof.maxInkX;
+        if (inkEndNorm * glyphScale > maxWidth && lineItems.length > 0) {
+          flushLine();
+          drawXNorm = -prof.minInkX;
+        }
+        const inkLeftX = (drawXNorm + prof.minInkX) * glyphScale;
+        const inkRightX = (drawXNorm + prof.maxInkX) * glyphScale;
+        lineItems.push({
+          kind: item.m.kind,
+          char: item.ce.char,
+          x: drawXNorm * glyphScale,
+          advance: Math.max(4 * glyphScale, inkRightX - inkLeftX),
+          underline: item.ce.underline,
+          wordOffsetY,
+          tintSlot: item.m.tintSlot,
+          glyph: item.m.glyph,
+          sheet: item.m.sheet,
+          metrics: item.m.metrics,
+          usesInkDrawX: true,
+          inkLeftX,
+          inkRightX,
+        });
+        lineChars.push(item.ce);
+        if (drawXNorm + prof.maxInkX > lineInkEndNorm) {
+          lineInkEndNorm = drawXNorm + prof.maxInkX;
+        }
+        prevPlaced = { ch: item.ce.char, drawXNorm, prof };
+      }
+      continue;
+    }
+
+    if (lineItems.length > 0 && lineInkEndNorm * glyphScale + spacePx + tokenWidthPx > maxWidth) {
+      flushLine();
+    } else if (pendingSpaceChars && lineItems.length > 0) {
+      const spaceStartPx = lineInkEndNorm * glyphScale;
+      lineItems.push({
+        kind: 'space',
+        char: pendingSpaceChars.map((c) => c.char).join(''),
+        x: spaceStartPx,
+        advance: spacePx,
+        underline: pendingSpaceChars.every((c) => c.underline),
+        wordOffsetY: 0,
+        tintSlot: 0,
+        usesInkDrawX: true,
+        inkLeftX: spaceStartPx,
+        inkRightX: spaceStartPx + spacePx,
+      });
+      lineChars.push(...pendingSpaceChars);
+      lineInkEndNorm += pendingSpaceGapNorm;
+    }
+    pendingSpaceChars = null;
+    pendingSpaceGapNorm = 0;
+
+    const wordStartNorm = lineInkEndNorm;
+    for (let i = 0; i < measured.length; i++) {
+      const item = measured[i];
+      const prof = item.m.profile!;
+      const drawXNorm = wordStartNorm + relDrawXNorm[i];
+      const inkLeftX = (drawXNorm + prof.minInkX) * glyphScale;
+      const inkRightX = (drawXNorm + prof.maxInkX) * glyphScale;
       lineItems.push({
         kind: item.m.kind,
         char: item.ce.char,
-        x: cursorX,
-        advance: item.m.advance,
+        x: drawXNorm * glyphScale,
+        advance: Math.max(4 * glyphScale, inkRightX - inkLeftX),
         underline: item.ce.underline,
+        wordOffsetY,
+        tintSlot: item.m.tintSlot,
         glyph: item.m.glyph,
         sheet: item.m.sheet,
         metrics: item.m.metrics,
+        usesInkDrawX: true,
+        inkLeftX,
+        inkRightX,
       });
       lineChars.push(item.ce);
-      cursorX += item.m.advance;
+      if (drawXNorm + prof.maxInkX > lineInkEndNorm) {
+        lineInkEndNorm = drawXNorm + prof.maxInkX;
+      }
     }
   }
 
@@ -540,7 +846,7 @@ function wrapGlyphRunsForLine(
       runs: [],
       messiness: 0,
       pressureVariation: 0,
-      inkColor: config.inkColor,
+      inkColor,
       measuredWidth: 0,
       availableWidth: maxWidth,
     });
@@ -2229,12 +2535,10 @@ function applyScannedPostProcess(
   return out;
 }
 
-const SCANNED_INK_REFERENCE = '#262b63';
-
 /**
- * Draws a "My Handwriting" visual line directly from the scanned transparent PNGs
- * using saved baseline/offsets/advance metrics. Strictly zero warp, zero ink texture,
- * zero rotation, and ink color kept as scanned. Every baseline sits on `baseY`.
+ * Draws a "My Handwriting" visual line from normalized, optionally eroded source-res
+ * alpha masks filled with a single dark ink color + subtle smooth intra-stroke variation.
+ * Strictly zero warp, zero per-letter rotation, and slight seeded baseline offset per word.
  */
 function renderMyHandwritingVisualLine(
   ctx: CanvasRenderingContext2D,
@@ -2247,10 +2551,26 @@ function renderMyHandwritingVisualLine(
   if (!gl) return;
 
   const startX = config.marginX + gl.bulletIndent;
+  const inkColor = vl.inkColor || config.inkColor;
+  const baseStrokeWidth = Math.max(
+    2.5,
+    Math.min(14.0, config.myHandwritingStrokeWidth ?? DEFAULT_CENTERLINE_WIDTH_PX)
+  );
+  const smoothing = Math.max(
+    0,
+    Math.min(1, config.myHandwritingSmoothing ?? DEFAULT_CENTERLINE_SMOOTHING)
+  );
+  const pressureStrength = Math.max(
+    0,
+    Math.min(1, config.myHandwritingPressureStrength ?? DEFAULT_CENTERLINE_PRESSURE)
+  );
+  const taperEnabled = config.myHandwritingTaperEnabled ?? DEFAULT_TAPER_ENABLED;
+  const fallbackIds = glyphData.fallbackIds;
+  const reversedStrokes = glyphData.reversedStrokes;
 
   if (vl.blockType === 'bullet' && vl.isFirstSubline) {
     ctx.save();
-    ctx.fillStyle = SCANNED_INK_REFERENCE;
+    ctx.fillStyle = inkColor;
     ctx.beginPath();
     ctx.arc(
       config.marginX + gl.bulletIndent * 0.42,
@@ -2268,7 +2588,7 @@ function renderMyHandwritingVisualLine(
   const flushUnderline = () => {
     if (underlineStart === null) return;
     ctx.save();
-    ctx.strokeStyle = SCANNED_INK_REFERENCE;
+    ctx.strokeStyle = inkColor;
     ctx.lineWidth = Math.max(1.1, vl.fontSize * 0.042);
     ctx.beginPath();
     const uy = baseY + Math.max(3, vl.fontSize * 0.14);
@@ -2281,20 +2601,22 @@ function renderMyHandwritingVisualLine(
 
   for (const item of gl.items) {
     const penX = startX + item.x;
+    const itemLeft = item.inkLeftX !== undefined ? startX + item.inkLeftX : penX;
+    const itemRight = item.inkRightX !== undefined ? startX + item.inkRightX : penX + item.advance;
 
     if (item.underline && item.kind !== 'space') {
-      if (underlineStart === null) underlineStart = penX;
-      underlineEnd = penX + item.advance;
+      if (underlineStart === null) underlineStart = itemLeft;
+      underlineEnd = itemRight;
     } else if (!item.underline) {
       flushUnderline();
     } else if (item.underline && underlineStart !== null) {
-      underlineEnd = penX + item.advance;
+      underlineEnd = itemRight;
     }
 
     if (item.kind === 'missing') {
       ctx.save();
       const boxH = vl.fontSize * 0.68;
-      const boxY = baseY - boxH;
+      const boxY = baseY + item.wordOffsetY - boxH;
       ctx.strokeStyle = '#d97706';
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 2]);
@@ -2316,13 +2638,29 @@ function renderMyHandwritingVisualLine(
     const img = glyphData.images.get(item.glyph.id);
     if (!img || !img.complete || img.naturalWidth === 0) continue;
 
+    const sheetScaleFactor = item.sheet.commonScaleFactor || 1;
+    const targetWidthOnSheet = baseStrokeWidth / sheetScaleFactor;
+    const useOriginal = fallbackIds?.has(item.glyph.id) ?? false;
+    const processedCanvas = getCenterlineGlyphCanvas(
+      item.glyph,
+      img,
+      targetWidthOnSheet,
+      smoothing,
+      pressureStrength,
+      inkColor,
+      glyphData.centerlines,
+      useOriginal,
+      reversedStrokes,
+      taperEnabled
+    );
+
     const sheetScale = item.sheet.commonScaleFactor * gl.glyphScale;
-    const drawX = penX + item.metrics.leftOffset * sheetScale;
-    const drawY = baseY - item.metrics.baselineY * sheetScale;
+    const drawX = item.usesInkDrawX ? penX : penX + item.metrics.leftOffset * sheetScale;
+    const drawY = baseY + item.wordOffsetY - item.metrics.baselineY * sheetScale;
     const drawW = item.glyph.width * sheetScale;
     const drawH = item.glyph.height * sheetScale;
 
-    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+    ctx.drawImage(processedCanvas, drawX, drawY, drawW, drawH);
   }
 
   flushUnderline();

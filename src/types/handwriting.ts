@@ -140,6 +140,17 @@ export interface HandwritingConfig {
   glyphVariantMixing: boolean;
   latinGlyphWarp: boolean; // Prototype Option 2: smooth per-glyph warp on non-cursive Latin only
   latinInkTexture: boolean; // Optional ballpoint grain & darkness variation inside Latin strokes
+  myHandwritingStrokeWidth: number; // 2.5 - 14.0 px normalized sheet-1 stroke width for My Handwriting centerline redraw
+  myHandwritingStrokeToORatio: number; // stroke width divided by mean normalized "o" height (default 0.115 -> ~7.0 px)
+  myHandwritingSmoothing: number; // 0 - 1 corner-preserving pixel-kink smoothing
+  myHandwritingPressureStrength: number; // 0 - 1 rule-based downstroke / start-pool / turn-pool / taper strength
+  myHandwritingTaperEnabled: boolean; // taper open stroke ends (mainly exits; never joins or dots)
+  myHandwritingInkSpacing: boolean; // true = row-by-row ink-distance spacing; false = old metrics spacing
+  myHandwritingLetterGap: number; // target horizontal ink gap between neighbouring glyphs, in "o"-width units
+  myHandwritingLetterGapVariation: number; // 0 - 0.8 seeded random variation per letter gap
+  myHandwritingWordGapRatio: number; // word gap in "o"-width units (clearly larger than letter gap)
+  myHandwritingWordGapBase: number; // 16 - 96 normalized glyph px base space width (used by old metrics spacing)
+  myHandwritingWordGapVariation: number; // 0 - 0.8 fractional seeded random variation per word gap
   randomSeed: number;
 
   // Global Spacing & Margins

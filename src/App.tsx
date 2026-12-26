@@ -20,10 +20,22 @@ import {
   STYLE_PRESETS,
 } from './constants/fontsAndPresets';
 import { GlyphTestApp } from './glyph-test/GlyphTestApp';
-import type { GlyphManifest, LoadedGlyphData, MetricsOverrides } from './glyph-test/types';
+import { buildCenterlineManifestMap } from './glyph-test/centerlineEngine';
+import type {
+  CenterlineManifest,
+  GlyphManifest,
+  LoadedGlyphData,
+  MetricsOverrides,
+  PrecomputedGlyphCenterline,
+  ReversedStrokesMap,
+} from './glyph-test/types';
 import {
+  loadGlyphFallbacksFromStorage,
   loadGlyphOverridesFromStorage,
+  loadReversedStrokesFromStorage,
+  saveGlyphFallbacksToStorage,
   saveGlyphOverridesToStorage,
+  saveReversedStrokesToStorage,
 } from './glyph-test/variantPicker';
 import type {
   HandwritingConfig,
@@ -81,10 +93,24 @@ export default function App() {
   const [glyphOverrides, setGlyphOverrides] = useState<MetricsOverrides>(
     loadGlyphOverridesFromStorage
   );
+  const [glyphFallbackList, setGlyphFallbackList] = useState<string[]>(
+    loadGlyphFallbacksFromStorage
+  );
+  const [glyphReversedStrokes, setGlyphReversedStrokes] = useState<ReversedStrokesMap>(
+    loadReversedStrokesFromStorage
+  );
+  const [glyphCenterlines, setGlyphCenterlines] = useState<
+    Map<string, PrecomputedGlyphCenterline>
+  >(() => new Map());
   const glyphImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [glyphCacheVersion, setGlyphCacheVersion] = useState<number>(0);
   const [glyphsReady, setGlyphsReady] = useState<boolean>(false);
   const glyphLoadStartedRef = useRef<boolean>(false);
+
+  const glyphFallbackIds = useMemo(
+    () => new Set(glyphFallbackList),
+    [glyphFallbackList]
+  );
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -168,28 +194,68 @@ export default function App() {
     config.penProfile,
   ]);
 
-  // Persist glyph editor metric overrides so edits survive reloads
+  // Persist glyph editor metric overrides & fallback IDs so edits survive reloads
   useEffect(() => {
     saveGlyphOverridesToStorage(glyphOverrides);
   }, [glyphOverrides]);
 
+  useEffect(() => {
+    saveGlyphFallbacksToStorage(glyphFallbackList);
+  }, [glyphFallbackList]);
+
+  useEffect(() => {
+    saveReversedStrokesToStorage(glyphReversedStrokes);
+  }, [glyphReversedStrokes]);
+
+  const handleToggleGlyphFallback = useCallback((glyphId: string) => {
+    setGlyphFallbackList((prev) =>
+      prev.includes(glyphId) ? prev.filter((id) => id !== glyphId) : [...prev, glyphId]
+    );
+  }, []);
+
+  const handleSetGlyphFallbacks = useCallback((ids: string[]) => {
+    setGlyphFallbackList(Array.from(new Set(ids)));
+  }, []);
+
+  const handleToggleReverseStroke = useCallback((glyphId: string, strokeIndex: number) => {
+    setGlyphReversedStrokes((prev) => {
+      const curr = prev[glyphId] ?? [];
+      const next = curr.includes(strokeIndex)
+        ? curr.filter((idx) => idx !== strokeIndex)
+        : [...curr, strokeIndex];
+      const copy = { ...prev };
+      if (next.length === 0) delete copy[glyphId];
+      else copy[glyphId] = next;
+      return copy;
+    });
+  }, []);
+
   const usingMyHandwriting =
     !config.customEnglishFont && config.englishFont === MY_HANDWRITING_FONT;
 
-  // Load glyph manifest & PNGs on demand (when Glyph editor or My Handwriting is opened)
+  // Load glyph manifest, precomputed centerlines & PNGs on demand
   useEffect(() => {
     if (glyphLoadStartedRef.current) return;
     if (activeTab !== 'glyphs' && !usingMyHandwriting) return;
     glyphLoadStartedRef.current = true;
 
     let cancelled = false;
-    fetch('/glyphs/manifest.json')
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading /glyphs/manifest.json`);
-        return res.json() as Promise<GlyphManifest>;
-      })
-      .then((manifest) => {
+
+    const manifestPromise = fetch('/glyphs/manifest.json').then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status} loading /glyphs/manifest.json`);
+      return res.json() as Promise<GlyphManifest>;
+    });
+
+    const centerlinePromise = fetch('/glyphs/centerlines.json')
+      .then((res) => (res.ok ? (res.json() as Promise<CenterlineManifest>) : null))
+      .catch(() => null);
+
+    Promise.all([manifestPromise, centerlinePromise])
+      .then(([manifest, clManifest]) => {
         if (cancelled) return;
+        if (clManifest) {
+          setGlyphCenterlines(buildCenterlineManifestMap(clManifest));
+        }
         setGlyphManifest(manifest);
 
         const cache = glyphImageCacheRef.current;
@@ -236,9 +302,12 @@ export default function App() {
       manifest: glyphManifest,
       overrides: glyphOverrides,
       images: glyphImageCacheRef.current,
+      centerlines: glyphCenterlines,
+      fallbackIds: glyphFallbackIds,
+      reversedStrokes: glyphReversedStrokes,
       ready: glyphsReady,
     };
-  }, [glyphManifest, glyphOverrides, glyphsReady]);
+  }, [glyphManifest, glyphOverrides, glyphCenterlines, glyphFallbackIds, glyphReversedStrokes, glyphsReady]);
 
   // Debounced multi-page canvas rendering at snappy 150 DPI for live interactive preview
   useEffect(() => {
@@ -556,8 +625,33 @@ export default function App() {
               error={glyphError}
               overrides={glyphOverrides}
               imageCache={glyphImageCacheRef.current}
+              centerlines={glyphCenterlines}
+              reversedStrokes={glyphReversedStrokes}
+              fallbackIds={glyphFallbackIds}
+              strokeWidth={config.myHandwritingStrokeWidth ?? 7}
+              strokeToORatio={config.myHandwritingStrokeToORatio ?? 0.115}
+              smoothing={config.myHandwritingSmoothing ?? 0.45}
+              pressureStrength={config.myHandwritingPressureStrength ?? 0.5}
+              taperEnabled={config.myHandwritingTaperEnabled ?? true}
               cacheVersion={glyphCacheVersion}
               onChangeOverrides={setGlyphOverrides}
+              onToggleFallback={handleToggleGlyphFallback}
+              onSetFallbacks={handleSetGlyphFallbacks}
+              onToggleReverseStroke={handleToggleReverseStroke}
+              onSetReversedStrokes={setGlyphReversedStrokes}
+              onChangeStrokeWidth={(w, ratio) =>
+                handleUpdateConfig({
+                  myHandwritingStrokeWidth: w,
+                  myHandwritingStrokeToORatio: ratio,
+                })
+              }
+              onChangeSmoothing={(s) => handleUpdateConfig({ myHandwritingSmoothing: s })}
+              onChangePressureStrength={(p) =>
+                handleUpdateConfig({ myHandwritingPressureStrength: p })
+              }
+              onChangeTaperEnabled={(t) =>
+                handleUpdateConfig({ myHandwritingTaperEnabled: t })
+              }
               onNotify={showToast}
             />
           </div>

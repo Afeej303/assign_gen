@@ -35,14 +35,14 @@ function smoothstep(t: number): number {
   return t * t * (3 - 2 * t);
 }
 
-interface SmoothNoiseField2D {
+export interface SmoothNoiseField2D {
   grid: Float32Array;
   size: number;
   mask: number;
   invWavelength: number;
 }
 
-function createSmoothNoiseField(
+export function createSmoothNoiseField(
   seed: number,
   wavelengthPx: number,
   size = 64
@@ -60,7 +60,7 @@ function createSmoothNoiseField(
   };
 }
 
-function sampleSmoothNoise(field: SmoothNoiseField2D, x: number, y: number): number {
+export function sampleSmoothNoise(field: SmoothNoiseField2D, x: number, y: number): number {
   const gx = x * field.invWavelength;
   const gy = y * field.invWavelength;
 

@@ -1,16 +1,39 @@
-import { useEffect, useRef } from 'react';
-import { ChevronLeft, ChevronRight, RotateCcw, X } from 'lucide-react';
-import type { GlyphEntry, GlyphManifest, GlyphMetrics } from './types';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeftRight, ChevronLeft, ChevronRight, RotateCcw, X } from 'lucide-react';
+import {
+  applyStrokeDirections,
+  getCenterlineGlyphCanvas,
+  getGlyphCenterline,
+  smoothPixelKinks,
+} from './centerlineEngine';
+import type {
+  GlyphEntry,
+  GlyphManifest,
+  GlyphMetrics,
+  PrecomputedGlyphCenterline,
+  ReversedStrokesMap,
+} from './types';
 import { getFlagLabel, VARIANT_BADGE_CLASSES } from './variantPicker';
+
+const STROKE_COLORS = ['#dc2626', '#2563eb', '#059669', '#9333ea', '#d97706', '#0891b2'];
 
 interface GlyphEditorModalProps {
   glyph: GlyphEntry;
   manifest: GlyphManifest;
   metrics: GlyphMetrics;
   isModified: boolean;
+  isFallbackOriginal?: boolean;
   imageCache: Map<string, HTMLImageElement>;
+  centerlines?: Map<string, PrecomputedGlyphCenterline>;
+  reversedStrokes?: ReversedStrokesMap;
+  strokeWidth?: number;
+  smoothing?: number;
+  pressureStrength?: number;
+  taperEnabled?: boolean;
   cacheVersion: number;
   onChange: (next: GlyphMetrics) => void;
+  onToggleFallback?: () => void;
+  onToggleReverseStroke?: (glyphId: string, strokeIndex: number) => void;
   onReset: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -22,9 +45,18 @@ export function GlyphEditorModal({
   manifest,
   metrics,
   isModified,
+  isFallbackOriginal = false,
   imageCache,
+  centerlines,
+  reversedStrokes,
+  strokeWidth = 7,
+  smoothing = 0.45,
+  pressureStrength = 0.5,
+  taperEnabled = true,
   cacheVersion,
   onChange,
+  onToggleFallback,
+  onToggleReverseStroke,
   onReset,
   onPrev,
   onNext,
@@ -33,9 +65,23 @@ export function GlyphEditorModal({
   const editorCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const contextCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ startY: number; startBaseline: number } | null>(null);
+  const [showArrows, setShowArrows] = useState(true);
+  const [previewMode, setPreviewMode] = useState<'redraw' | 'orig'>('redraw');
 
   const sheet = manifest.sheets[glyph.sheetId];
   const zoom = 2.1;
+
+  const orientedCenterline = useMemo(() => {
+    void cacheVersion;
+    const img = imageCache.get(glyph.id);
+    const raw = getGlyphCenterline(glyph, img, centerlines);
+    if (!raw) return null;
+    const oriented = applyStrokeDirections(raw, reversedStrokes?.[glyph.id]);
+    return {
+      ...oriented,
+      strokes: oriented.strokes.map((s) => smoothPixelKinks(s, smoothing)),
+    };
+  }, [glyph, imageCache, centerlines, reversedStrokes, smoothing, cacheVersion]);
 
   // Close on Escape, navigate on arrows
   useEffect(() => {
@@ -125,14 +171,151 @@ export function GlyphEditorModal({
     ctx.strokeRect(drawX, drawY, drawW, drawH);
 
     const img = imageCache.get(glyph.id);
-    if (img && img.complete) {
+    if (previewMode === 'redraw' && !isFallbackOriginal) {
+      const sheetScale = sheet?.commonScaleFactor || 1;
+      const clCanvas = getCenterlineGlyphCanvas(
+        glyph,
+        img,
+        strokeWidth / sheetScale,
+        smoothing,
+        pressureStrength,
+        '#1B2A4A',
+        centerlines,
+        false,
+        reversedStrokes,
+        taperEnabled
+      );
+      ctx.drawImage(clCanvas, drawX, drawY, drawW, drawH);
+    } else if (img && img.complete) {
       ctx.drawImage(img, drawX, drawY, drawW, drawH);
+    }
+
+    // Draw stroke centerlines + inferred/reversed drawing-direction arrows
+    if (showArrows && orientedCenterline) {
+      ctx.save();
+      for (let si = 0; si < orientedCenterline.strokes.length; si++) {
+        const stroke = orientedCenterline.strokes[si];
+        const color = STROKE_COLORS[si % STROKE_COLORS.length];
+        const pts = stroke.points;
+        if (pts.length === 0) continue;
+
+        if (stroke.isDot || pts.length === 1) {
+          const sx = drawX + pts[0].x * zoom;
+          const sy = drawY + pts[0].y * zoom;
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
+        }
+
+        // Stroke path line
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.0;
+        ctx.globalAlpha = 0.88;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(drawX + pts[0].x * zoom, drawY + pts[0].y * zoom);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(drawX + pts[i].x * zoom, drawY + pts[i].y * zoom);
+        }
+        ctx.stroke();
+
+        // Directional arrowheads along the stroke
+        const arrowSpacing = Math.max(26, Math.min(48, stroke.length * 0.45));
+        const arrowPositions: number[] = [];
+        if (stroke.length >= 16) {
+          for (let s = arrowSpacing * 0.55; s < stroke.length - 6; s += arrowSpacing) {
+            arrowPositions.push(s);
+          }
+          if (arrowPositions.length === 0) arrowPositions.push(stroke.length * 0.5);
+        } else {
+          arrowPositions.push(stroke.length * 0.55);
+        }
+
+        ctx.fillStyle = color;
+        for (const targetS of arrowPositions) {
+          let segIdx = 0;
+          while (segIdx < pts.length - 2 && pts[segIdx + 1].s < targetS) segIdx++;
+          const pA = pts[Math.max(0, segIdx - 1)];
+          const pB = pts[Math.min(pts.length - 1, segIdx + 1)];
+          const ax = drawX + pts[segIdx].x * zoom;
+          const ay = drawY + pts[segIdx].y * zoom;
+          const angle = Math.atan2(pB.y - pA.y, pB.x - pA.x);
+          const headLen = 8.5;
+          const headW = 4.5;
+
+          ctx.save();
+          ctx.translate(ax, ay);
+          ctx.rotate(angle);
+          ctx.beginPath();
+          ctx.moveTo(headLen * 0.55, 0);
+          ctx.lineTo(-headLen * 0.45, -headW);
+          ctx.lineTo(-headLen * 0.45, headW);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Start dot (solid green circle with white ring)
+        const sx = drawX + pts[0].x * zoom;
+        const sy = drawY + pts[0].y * zoom;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#16a34a';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Stroke index badge near start
+        ctx.font = 'bold 9px monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(si + 1), sx, sy + 0.5);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+
+        // End dot (hollow ring for open strokes)
+        if (!stroke.closed) {
+          const last = pts[pts.length - 1];
+          const ex = drawX + last.x * zoom;
+          const ey = drawY + last.y * zoom;
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(ex, ey, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
 
     ctx.fillStyle = '#dc2626';
     ctx.font = 'bold 10px monospace';
     ctx.fillText(`baseline (${metrics.baselineY}px)`, 8, baseY - 6);
-  }, [glyph, metrics, imageCache, cacheVersion]);
+  }, [
+    glyph,
+    metrics,
+    imageCache,
+    cacheVersion,
+    previewMode,
+    isFallbackOriginal,
+    showArrows,
+    orientedCenterline,
+    sheet,
+    strokeWidth,
+    smoothing,
+    pressureStrength,
+    taperEnabled,
+    centerlines,
+    reversedStrokes,
+  ]);
 
   // Draw mini context line ("n" [glyph] "o") at one common scale
   useEffect(() => {
@@ -340,9 +523,29 @@ export function GlyphEditorModal({
                 title="Drag vertically to shift baseline"
               />
             </div>
-            <p className="text-[11px] text-slate-500">
-              Tip: drag vertically on the checkerboard above to shift the glyph against the red baseline.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <p className="text-slate-500">
+                Drag vertically on canvas to shift baseline.
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode((m) => (m === 'redraw' ? 'orig' : 'redraw'))}
+                  className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {previewMode === 'redraw' ? 'Showing: Redraw' : 'Showing: Original'}
+                </button>
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={showArrows}
+                    onChange={(e) => setShowArrows(e.target.checked)}
+                    className="accent-red-600"
+                  />
+                  Arrows
+                </label>
+              </div>
+            </div>
             <div>
               <div className="mb-1 text-[11px] font-medium text-slate-600">
                 Ruled-line context (n + active + o, common scale)
@@ -401,6 +604,70 @@ export function GlyphEditorModal({
                 </span>{' '}
                 (normalized)
               </div>
+
+              {onToggleReverseStroke && orientedCenterline && orientedCenterline.strokes.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                  <div className="mb-2 flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800">
+                      Stroke Directions ({orientedCenterline.strokes.length})
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      Green=start · Ring=end
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {orientedCenterline.strokes.map((stroke, idx) => {
+                      const color = STROKE_COLORS[idx % STROKE_COLORS.length];
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-bold text-white"
+                              style={{ backgroundColor: color }}
+                            >
+                              {idx + 1}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-700">
+                              {stroke.directionLabel ?? 'stroke'}
+                              {stroke.reversed ? ' (reversed)' : ''}
+                            </span>
+                          </div>
+                          {!stroke.isDot && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleReverseStroke(glyph.id, idx)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                            >
+                              <ArrowLeftRight className="h-3 w-3" />
+                              Reverse
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {onToggleFallback && (
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/50 px-3.5 py-2.5 text-xs text-slate-800">
+                  <div>
+                    <div className="font-semibold text-blue-950">Use original image (fallback)</div>
+                    <div className="text-[11px] text-slate-600">
+                      Skip centerline redraw for this glyph and use its normalized scanned mask.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={isFallbackOriginal}
+                    onChange={onToggleFallback}
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                </label>
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-3">
