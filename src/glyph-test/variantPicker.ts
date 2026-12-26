@@ -245,11 +245,12 @@ export function createGlyphRng(seed: number): () => number {
 }
 
 const EXCLUDED_FROM_SEQUENCE = new Set(['Q_dup', '`2']);
+const EXCLUDED_GLYPH_IDS = new Set(['v4_u0057']);
 
 export function buildVariantMap(manifest: GlyphManifest): Map<string, GlyphEntry[]> {
   const map = new Map<string, GlyphEntry[]>();
   for (const g of manifest.glyphs) {
-    if (EXCLUDED_FROM_SEQUENCE.has(g.char)) continue;
+    if (EXCLUDED_FROM_SEQUENCE.has(g.char) || EXCLUDED_GLYPH_IDS.has(g.id)) continue;
     const list = map.get(g.char) ?? [];
     list.push(g);
     map.set(g.char, list);

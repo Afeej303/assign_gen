@@ -411,8 +411,8 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   paperGrain: 0.54,
   spineLighting: 0.36,
   bleedThrough: 0.28,
-  showRuledLines: true,
-  showMarginLine: true,
+  showRuledLines: false,
+  showMarginLine: false,
   ruleLineColor: '#B8CBE0',
   marginLineColor: '#DDA0A3',
 
