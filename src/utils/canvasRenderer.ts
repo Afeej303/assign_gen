@@ -1,6 +1,7 @@
 import { ARABIC_FONTS, ENGLISH_FONTS } from '../constants/fontsAndPresets';
 import { getPenProfile } from '../constants/penProfiles';
 import {
+  applyBallpointInkTexture,
   applyStrokeAwareInkDeposition,
   createContinuousPressureModel,
   createGlyphInkSessionModel,
@@ -48,7 +49,6 @@ const VARIANT_CANDIDATE_CHARS = new Set([
   'g',
   'o',
   's',
-  't',
   'n',
   'r',
   'd',
@@ -58,7 +58,7 @@ const VARIANT_CANDIDATE_CHARS = new Set([
 ]);
 
 // Connected cursive Latin fonts that benefit from smoother adjacent letter ink correlation
-const CURSIVE_CONNECTED_FONTS = new Set([
+export const CURSIVE_CONNECTED_FONTS = new Set([
   'Cedarville Cursive',
   'La Belle Aurore',
   'Homemade Apple',
@@ -459,6 +459,64 @@ function wrapRunsForLine(
   return wrappedLines;
 }
 
+const BASELINE_ABOVE_RULE_PX = 2;
+
+function getRuleGrid(config: HandwritingConfig): {
+  step: number;
+  firstBaselineY: number;
+} {
+  const step = Math.max(24, config.baseLineSpacing * config.normalLineSpacing);
+  const firstBaselineY = config.marginTop + config.baseLineSpacing * 0.72;
+  return { step, firstBaselineY };
+}
+
+function measureVisualLineVerticalMetrics(
+  ctx: CanvasRenderingContext2D,
+  vl: WrappedVisualLine,
+  config: HandwritingConfig,
+  penProfile: PenProfileSpec
+): { ascent: number; descent: number } {
+  if (vl.blockType === 'blank' || vl.runs.length === 0) {
+    return { ascent: 0, descent: 0 };
+  }
+
+  const isMajorHeading = vl.blockType === 'h1' || vl.blockType === 'h2';
+  let maxAscent = 0;
+  let maxDescent = 0;
+
+  for (const run of vl.runs) {
+    if (!run.text.trim()) continue;
+    const { cssWeight } = resolveOpticalFontWeight(
+      vl.fontMeta,
+      vl.direction,
+      config,
+      penProfile,
+      run.bold,
+      isMajorHeading
+    );
+    ctx.font = buildCanvasFont(vl.fontFamily, vl.fontSize, cssWeight, run.italic);
+    const metrics = ctx.measureText(run.text);
+    const a =
+      typeof metrics.actualBoundingBoxAscent === 'number' &&
+      metrics.actualBoundingBoxAscent > 0
+        ? metrics.actualBoundingBoxAscent
+        : vl.fontSize * 0.78;
+    const d =
+      typeof metrics.actualBoundingBoxDescent === 'number' &&
+      metrics.actualBoundingBoxDescent >= 0
+        ? metrics.actualBoundingBoxDescent
+        : vl.fontSize * 0.24;
+    if (a > maxAscent) maxAscent = a;
+    if (d > maxDescent) maxDescent = d;
+  }
+
+  if (maxAscent === 0 && maxDescent === 0) {
+    return { ascent: vl.fontSize * 0.78, descent: vl.fontSize * 0.24 };
+  }
+
+  return { ascent: maxAscent, descent: maxDescent };
+}
+
 function paginateLines(
   ctx: CanvasRenderingContext2D,
   lines: DocumentLine[],
@@ -466,9 +524,13 @@ function paginateLines(
   config: HandwritingConfig,
   penProfile: PenProfileSpec
 ): PaginatedPage[] {
+  const { step, firstBaselineY } = getRuleGrid(config);
   const pages: PaginatedPage[] = [];
   let currentPage: PaginatedPage = { lines: [], hasRtl: false, hasLtr: false };
-  let y = config.marginTop + config.baseLineSpacing * 0.72;
+  let row = 0;
+  let y = firstBaselineY;
+  let lastNonBlankRow: number | null = null;
+  let lastNonBlankDescent = 0;
   const maxY = LOGICAL_HEIGHT - config.marginBottom;
 
   for (const line of lines) {
@@ -477,27 +539,47 @@ function paginateLines(
 
     for (let i = 0; i < visualLines.length; i++) {
       const vl = visualLines[i];
+      const prevLine = currentPage.lines[currentPage.lines.length - 1]?.visualLine;
       if (
         vl.isFirstSubline &&
         vl.blockType.startsWith('h') &&
-        currentPage.lines.length > 0
+        prevLine &&
+        prevLine.blockType !== 'blank'
       ) {
-        y += config.baseLineSpacing * 0.34;
+        row += 1;
+        y = firstBaselineY + row * step;
+      }
+
+      const metrics = measureVisualLineVerticalMetrics(ctx, vl, config, penProfile);
+      if (vl.blockType !== 'blank' && lastNonBlankRow !== null) {
+        const minGap = lastNonBlankDescent + metrics.ascent;
+        const minRowsAfterPrev = Math.max(1, Math.ceil(minGap / step));
+        const minRow = lastNonBlankRow + minRowsAfterPrev;
+        if (row < minRow) {
+          row = minRow;
+          y = firstBaselineY + row * step;
+        }
       }
 
       if (y > maxY && currentPage.lines.length > 0) {
         pages.push(currentPage);
         currentPage = { lines: [], hasRtl: false, hasLtr: false };
-        y = config.marginTop + config.baseLineSpacing * 0.72;
+        row = 0;
+        y = firstBaselineY;
+        lastNonBlankRow = null;
+        lastNonBlankDescent = 0;
       }
 
       if (vl.blockType !== 'blank') {
         if (vl.direction === 'rtl') currentPage.hasRtl = true;
         else currentPage.hasLtr = true;
+        lastNonBlankRow = row;
+        lastNonBlankDescent = metrics.descent;
       }
 
       currentPage.lines.push({ visualLine: vl, y });
-      y += vl.lineAdvance;
+      row += Math.max(1, Math.round(vl.lineAdvance / step));
+      y = firstBaselineY + row * step;
     }
   }
 
@@ -615,8 +697,8 @@ function drawPhysicalPaperAndRuling(
     ctx.lineWidth = 1.0;
     ctx.globalAlpha = 0.52;
 
-    const step = Math.max(24, config.baseLineSpacing * config.normalLineSpacing);
-    const firstRuleY = config.marginTop + config.baseLineSpacing * 0.72 + 8;
+    const { step, firstBaselineY } = getRuleGrid(config);
+    const firstRuleY = firstBaselineY + BASELINE_ABOVE_RULE_PX;
 
     const headerRuleY = Math.max(48, config.marginTop - 10);
     ctx.beginPath();
@@ -624,7 +706,9 @@ function drawPhysicalPaperAndRuling(
     ctx.lineTo(LOGICAL_WIDTH, headerRuleY);
     ctx.stroke();
 
-    for (let y = firstRuleY; y < LOGICAL_HEIGHT - config.marginBottom * 0.45; y += step) {
+    for (let row = 0; ; row++) {
+      const y = firstRuleY + row * step;
+      if (y >= LOGICAL_HEIGHT - config.marginBottom * 0.45) break;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(LOGICAL_WIDTH, y);
@@ -790,6 +874,183 @@ function drawPenStrokeWithStyle(
   }
 }
 
+// Reusable offscreen scratch buffers for the Option 2 Latin per-glyph warp prototype.
+// Kept separate from the main ink canvas and reused across every glyph to avoid GC churn.
+let warpStampCanvas: HTMLCanvasElement | null = null;
+let warpStampCtx: CanvasRenderingContext2D | null = null;
+let warpOutCanvas: HTMLCanvasElement | null = null;
+let warpOutCtx: CanvasRenderingContext2D | null = null;
+
+function ensureWarpScratchCanvases(
+  stampW: number,
+  stampH: number,
+  outW: number,
+  outH: number
+): {
+  sCanvas: HTMLCanvasElement;
+  sCtx: CanvasRenderingContext2D;
+  oCanvas: HTMLCanvasElement;
+  oCtx: CanvasRenderingContext2D;
+} | null {
+  if (!warpStampCanvas) {
+    warpStampCanvas = document.createElement('canvas');
+    warpStampCtx = warpStampCanvas.getContext('2d');
+  }
+  if (!warpOutCanvas) {
+    warpOutCanvas = document.createElement('canvas');
+    warpOutCtx = warpOutCanvas.getContext('2d');
+  }
+  if (!warpStampCtx || !warpOutCtx) return null;
+
+  if (warpStampCanvas.width < stampW) warpStampCanvas.width = stampW;
+  if (warpStampCanvas.height < stampH) warpStampCanvas.height = stampH;
+  if (warpOutCanvas.width < outW) warpOutCanvas.width = outW;
+  if (warpOutCanvas.height < outH) warpOutCanvas.height = outH;
+
+  return {
+    sCanvas: warpStampCanvas,
+    sCtx: warpStampCtx,
+    oCanvas: warpOutCanvas,
+    oCtx: warpOutCtx,
+  };
+}
+
+/**
+ * Option 2 prototype: renders a single non-cursive Latin glyph into a reusable offscreen
+ * stamp at full target DPI, applies a smooth baseline-anchored non-affine warp (slant shear,
+ * top-to-bottom loop taper, and gentle stem bow) via axis-aligned integer Y strips (zero
+ * hairline seams), then blits the warped glyph once onto the transformed line context.
+ *
+ * Uses a dedicated warpRng derived from warpSeed so the primary rng sequence stays identical
+ * whether latinGlyphWarp is enabled or disabled.
+ */
+function drawWarpedLatinGlyph(
+  ctx: CanvasRenderingContext2D,
+  ch: string,
+  drawX: number,
+  drawY: number,
+  activeFont: string,
+  fontSize: number,
+  naturalAdvance: number,
+  fillStr: string,
+  inkStyle: ResolvedGlyphInkStyle,
+  tool: WritingTool,
+  penProfile: PenProfileSpec,
+  emphasisMode: 'none' | 'bold' | 'heading',
+  needsRestrainedStrokePass: boolean,
+  messiness: number,
+  renderScale: number,
+  warpSeed: number,
+  rng: () => number
+) {
+  ctx.font = activeFont;
+  const metrics = ctx.measureText(ch);
+  const pad = Math.ceil(
+    4 +
+      Math.max(
+        penProfile.boldOffsetPx,
+        penProfile.headingOffsetPx,
+        penProfile.strokeReinforcementPx
+      ) +
+      (tool === 'marker' ? 2 : 0)
+  );
+  const inkLeft = Math.ceil(metrics.actualBoundingBoxLeft ?? fontSize * 0.25) + pad;
+  const inkRight = Math.ceil(metrics.actualBoundingBoxRight ?? naturalAdvance * 1.1) + pad;
+  const inkAscent = Math.ceil(metrics.actualBoundingBoxAscent ?? fontSize * 0.95) + pad;
+  const inkDescent = Math.ceil(metrics.actualBoundingBoxDescent ?? fontSize * 0.35) + pad;
+  const rawW = Math.max(2, inkLeft + inkRight);
+  const rawH = Math.max(2, inkAscent + inkDescent);
+
+  const warpRng = createSeededRng(warpSeed);
+  const skewX = (warpRng() * 2 - 1) * (0.055 + messiness * 0.065);
+  const taper = (warpRng() * 2 - 1) * (0.065 + messiness * 0.08);
+  const bowAmp = (warpRng() * 2 - 1) * (0.022 + messiness * 0.032) * fontSize;
+  const bowFreq = 0.8 + warpRng() * 0.55;
+  const vertScaleBias = 1 + (warpRng() * 2 - 1) * (0.025 + messiness * 0.03);
+
+  const maxShift =
+    Math.ceil(Math.abs(skewX) * rawH + Math.abs(bowAmp) + Math.abs(taper) * rawW * 0.65) + 4;
+  const outW = rawW + maxShift * 2;
+
+  const physStampW = Math.ceil(rawW * renderScale);
+  const physStampH = Math.ceil(rawH * renderScale);
+  const physOutW = Math.ceil(outW * renderScale);
+  const physOutH = physStampH;
+
+  const scratch = ensureWarpScratchCanvases(physStampW, physStampH, physOutW, physOutH);
+  if (!scratch) {
+    drawPenStrokeWithStyle(
+      ctx,
+      ch,
+      drawX,
+      drawY,
+      fillStr,
+      inkStyle,
+      tool,
+      penProfile,
+      emphasisMode,
+      needsRestrainedStrokePass,
+      rng
+    );
+    return;
+  }
+
+  const { sCanvas, sCtx, oCanvas, oCtx } = scratch;
+
+  sCtx.setTransform(1, 0, 0, 1, 0, 0);
+  sCtx.clearRect(0, 0, physStampW, physStampH);
+  sCtx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+  sCtx.font = activeFont;
+  sCtx.direction = 'ltr';
+  sCtx.textAlign = 'left';
+  sCtx.textBaseline = 'alphabetic';
+  sCtx.shadowBlur = 0;
+
+  drawPenStrokeWithStyle(
+    sCtx,
+    ch,
+    inkLeft,
+    inkAscent,
+    fillStr,
+    inkStyle,
+    tool,
+    penProfile,
+    emphasisMode,
+    needsRestrainedStrokePass,
+    rng
+  );
+
+  oCtx.setTransform(1, 0, 0, 1, 0, 0);
+  oCtx.clearRect(0, 0, physOutW, physOutH);
+  oCtx.imageSmoothingEnabled = true;
+  oCtx.imageSmoothingQuality = 'high';
+
+  const stripPx = Math.max(1, Math.round(renderScale));
+  const baseRef = Math.max(8, fontSize * 0.55);
+  const padOffsetPx = maxShift * renderScale;
+  const centerX = physStampW * 0.5;
+
+  for (let sy = 0; sy < physStampH; sy += stripPx) {
+    const sh = Math.min(stripPx, physStampH - sy);
+    const rowMidLogical = (sy + sh * 0.5) / renderScale;
+    const t = Math.max(-0.8, Math.min(2.0, (inkAscent - rowMidLogical) / baseRef));
+    const shiftLogical =
+      skewX * t * baseRef + bowAmp * Math.sin(t * Math.PI * bowFreq);
+    const rowScaleX = 1 + taper * (t - 0.3);
+    const dw = physStampW * rowScaleX;
+    const dx = padOffsetPx + centerX - dw * 0.5 + shiftLogical * renderScale;
+    oCtx.drawImage(sCanvas, 0, sy, physStampW, sh, dx, sy, dw, sh);
+  }
+
+  const logicalOutW = physOutW / renderScale;
+  const logicalOutH = physOutH / renderScale;
+  const destX = drawX - inkLeft - maxShift;
+  const destY = drawY - inkAscent * vertScaleBias;
+  const destH = logicalOutH * vertScaleBias;
+
+  ctx.drawImage(oCanvas, 0, 0, physOutW, physOutH, destX, destY, logicalOutW, destH);
+}
+
 /**
  * Draws an organic hand-drawn underline calibrated to the active pen profile width
  * and inheriting the exact selected ink color (clean rgba(r, g, b, alpha)).
@@ -903,7 +1164,8 @@ function renderLtrVisualLine(
   config: HandwritingConfig,
   penProfile: PenProfileSpec,
   lineSeed: number,
-  rng: () => number
+  rng: () => number,
+  renderScale = 1
 ) {
   const rgb = hexToRgb(vl.inkColor);
   const isMajorHeading = vl.blockType === 'h1' || vl.blockType === 'h2';
@@ -1130,17 +1392,30 @@ function renderLtrVisualLine(
           VARIANT_CANDIDATE_CHARS.has(ch) &&
           rng() < 0.14 + vl.messiness * 0.09;
 
-        const activeFont = useVariant && variantFont ? variantFont : primaryFont;
+        let activeFont = useVariant && variantFont ? variantFont : primaryFont;
         ctx.font = activeFont;
 
-        // If a companion variant glyph is used, center it cleanly inside the natural kerning slot
+        // If a companion variant glyph is used, ensure its ink width fits safely inside
+        // the primary glyph's slot (preventing wide crossbars/overhangs from colliding with
+        // neighboring letters), then center it cleanly within the natural kerning slot.
         let variantOffsetX = 0;
         if (useVariant && variantFont) {
-          const variantW = ctx.measureText(ch).width;
-          variantOffsetX = Math.max(
-            -naturalAdvance * 0.15,
-            Math.min(naturalAdvance * 0.15, (naturalAdvance - variantW) * 0.5)
-          );
+          const vMetrics = ctx.measureText(ch);
+          const vInkW =
+            typeof vMetrics.actualBoundingBoxLeft === 'number' &&
+            typeof vMetrics.actualBoundingBoxRight === 'number'
+              ? vMetrics.actualBoundingBoxLeft + vMetrics.actualBoundingBoxRight
+              : vMetrics.width;
+          if (vInkW > naturalAdvance * 1.45) {
+            activeFont = primaryFont;
+            ctx.font = primaryFont;
+          } else {
+            const variantW = vMetrics.width;
+            variantOffsetX = Math.max(
+              -naturalAdvance * 0.15,
+              Math.min(naturalAdvance * 0.15, (naturalAdvance - variantW) * 0.5)
+            );
+          }
         }
 
         const glyphSample = inkSession.nextGlyph({
@@ -1182,19 +1457,47 @@ function renderLtrVisualLine(
         ctx.rotate(charAngle);
         ctx.scale(scaleX, scaleY);
 
-        drawPenStrokeWithStyle(
-          ctx,
-          ch,
-          -pivotX + variantOffsetX,
-          0,
-          fillStr,
-          inkStyle,
-          config.tool,
-          penProfile,
-          emphasisMode,
-          needsRestrainedStrokePass,
-          rng
-        );
+        if (config.latinGlyphWarp) {
+          const warpSeed =
+            (lineSeed ^
+              Math.imul(wordIdCounter, 73856093) ^
+              Math.imul(gi + 1, 19349663) ^
+              Math.imul(ch.charCodeAt(0), 83492791)) >>>
+            0;
+          drawWarpedLatinGlyph(
+            ctx,
+            ch,
+            -pivotX + variantOffsetX,
+            0,
+            activeFont,
+            vl.fontSize,
+            naturalAdvance,
+            fillStr,
+            inkStyle,
+            config.tool,
+            penProfile,
+            emphasisMode,
+            needsRestrainedStrokePass,
+            vl.messiness,
+            renderScale,
+            warpSeed,
+            rng
+          );
+        } else {
+          drawPenStrokeWithStyle(
+            ctx,
+            ch,
+            -pivotX + variantOffsetX,
+            0,
+            fillStr,
+            inkStyle,
+            config.tool,
+            penProfile,
+            emphasisMode,
+            needsRestrainedStrokePass,
+            rng
+          );
+        }
 
         ctx.restore();
 
@@ -1662,6 +1965,21 @@ export function renderDocumentToCanvases(
     inkCtx.scale(renderScale, renderScale);
 
     const lineSet = new Set<number>();
+    const useLatinTexture = config.latinInkTexture && page.hasLtr;
+    let latinCanvas: HTMLCanvasElement | null = null;
+    let latinCtx: CanvasRenderingContext2D | null = null;
+
+    if (useLatinTexture) {
+      latinCanvas = document.createElement('canvas');
+      latinCanvas.width = pageWidth;
+      latinCanvas.height = pageHeight;
+      latinCtx = latinCanvas.getContext('2d');
+      if (latinCtx) {
+        latinCtx.scale(renderScale, renderScale);
+      }
+    }
+
+    const pageSeed = config.randomSeed * 1009 + (pageIdx + 1) * 7919;
 
     for (let i = 0; i < page.lines.length; i++) {
       const { visualLine, y } = page.lines[i];
@@ -1676,11 +1994,30 @@ export function renderDocumentToCanvases(
       if (visualLine.direction === 'rtl') {
         renderRtlVisualLine(inkCtx, visualLine, y, config, penProfile, lineSeed, lineRng);
       } else {
-        renderLtrVisualLine(inkCtx, visualLine, y, config, penProfile, lineSeed, lineRng);
+        renderLtrVisualLine(
+          latinCtx ?? inkCtx,
+          visualLine,
+          y,
+          config,
+          penProfile,
+          lineSeed,
+          lineRng,
+          renderScale
+        );
       }
     }
 
-    const pageSeed = config.randomSeed * 1009 + (pageIdx + 1) * 7919;
+    if (latinCanvas && latinCtx) {
+      applyBallpointInkTexture(latinCanvas, {
+        tool: config.tool,
+        renderScale,
+        pageSeed,
+      });
+      inkCtx.save();
+      inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+      inkCtx.drawImage(latinCanvas, 0, 0);
+      inkCtx.restore();
+    }
     if (
       config.edgeRoughness > 0.01 ||
       config.pressureVariation > 0.01 ||

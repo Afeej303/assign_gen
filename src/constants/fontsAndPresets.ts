@@ -364,6 +364,8 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   terminalVariation: 0.24,
   edgeRoughness: 0.2,
   glyphVariantMixing: true,
+  latinGlyphWarp: false,
+  latinInkTexture: false,
   randomSeed: 42,
 
   baseFontSize: 32,

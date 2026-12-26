@@ -707,3 +707,113 @@ export function applyStrokeAwareInkDeposition(
 
   ctx.putImageData(workingImg, 0, 0);
 }
+
+export interface BallpointTextureParams {
+  tool: WritingTool;
+  renderScale: number;
+  pageSeed: number;
+}
+
+/**
+ * Optional Latin-only ballpoint paste texture applied to a transparent LTR ink layer.
+ * Reuses this module's smooth noise field helpers to add:
+ * - Fine oil-paste micro-grain inside strokes (scaled to renderScale for 150/300 DPI)
+ * - Slight intra-stroke darkness pooling and thin-film variation
+ *
+ * Strictly preserves pixels outside letter strokes (alpha === 0 untouched) and stays
+ * entirely in the chosen ink color (deepens RGB via Beer-Lambert scaling on rich spots
+ * and eases alpha toward the underlying paper on thin grain valleys — never adds white/gray).
+ */
+export function applyBallpointInkTexture(
+  latinInkCanvas: HTMLCanvasElement,
+  params: BallpointTextureParams
+): void {
+  const ctx = latinInkCanvas.getContext('2d');
+  if (!ctx) return;
+
+  const w = latinInkCanvas.width;
+  const h = latinInkCanvas.height;
+  const img = ctx.getImageData(0, 0, w, h);
+  const data = img.data;
+
+  // Locate active vertical ink band so blank margins take ~0 ms
+  let minY = h;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    const rowOffset = y * w * 4;
+    for (let x = 0; x < w; x += 2) {
+      if (data[rowOffset + x * 4 + 3] > 0) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        break;
+      }
+    }
+  }
+  if (maxY < minY) return;
+
+  // Fine ball-roll grain + subtle tonal pooling along each stroke (reusing existing noise helpers)
+  const fineGrainField = createSmoothNoiseField(
+    params.pageSeed + 8821,
+    1.35 * params.renderScale,
+    64
+  );
+  const midMottleField = createSmoothNoiseField(
+    params.pageSeed + 9311,
+    5.4 * params.renderScale,
+    64
+  );
+
+  const toolScale =
+    params.tool === 'pencil'
+      ? 1.25
+      : params.tool === 'gel'
+      ? 0.55
+      : params.tool === 'marker'
+      ? 0.7
+      : 1.0;
+
+  const grainAmp = 0.24 * toolScale;
+  const mottleAmp = 0.16 * toolScale;
+  const seedHash = (params.pageSeed * 374761393) | 0;
+
+  for (let y = minY; y <= maxY; y++) {
+    const rowIdx = y * w;
+    for (let x = 0; x < w; x++) {
+      const idx = (rowIdx + x) * 4;
+      const baseAlpha = data[idx + 3];
+      if (baseAlpha === 0) continue;
+
+      // Full texture inside stroke body; softened on anti-aliased edge pixels so shapes stay crisp
+      const coreWeight = baseAlpha >= 140 ? 1 : baseAlpha / 140;
+
+      // Fine correlated ballpoint grain blended with crisp sub-dot speckle
+      const smoothFine = sampleSmoothNoise(fineGrainField, x, y) * 2 - 1;
+      let hx = (seedHash ^ Math.imul(x, 668265263) ^ Math.imul(y, 2147483647)) | 0;
+      hx = Math.imul(hx ^ (hx >>> 15), 2246822519);
+      const speck = ((hx >>> 0) / 4294967295) * 2 - 1;
+      const fineGrain = smoothFine * 0.65 + speck * 0.35;
+
+      const mottle = sampleSmoothNoise(midMottleField, x, y) * 2 - 1;
+
+      const combined = (fineGrain * grainAmp + mottle * mottleAmp) * coreWeight;
+
+      if (combined >= 0) {
+        // Richer ink paste: subtle Beer-Lambert RGB deepening + modest alpha boost
+        const deepen = Math.min(0.26, combined * 0.62);
+        const darkMul = 1 - deepen;
+        data[idx] = data[idx] * darkMul;
+        data[idx + 1] = data[idx + 1] * darkMul;
+        data[idx + 2] = data[idx + 2] * darkMul;
+        data[idx + 3] = Math.min(254, baseAlpha * (1 + combined * 0.32));
+      } else {
+        // Thin oil-paste grain valley: keep exact ink RGB hue untouched, ease alpha
+        // so the real paper color shows through naturally inside the stroke
+        const alphaMul = Math.max(0.58, 1 + combined * 1.1);
+        data[idx + 3] = Math.max(1, baseAlpha * alphaMul);
+      }
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+}
+

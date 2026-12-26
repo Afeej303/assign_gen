@@ -6,6 +6,7 @@ import {
   INK_SWATCHES,
 } from '../constants/fontsAndPresets';
 import { PEN_PROFILE_LIST } from '../constants/penProfiles';
+import { CURSIVE_CONNECTED_FONTS } from '../utils/canvasRenderer';
 import type {
   FontWeightPreference,
   HandwritingConfig,
@@ -52,6 +53,8 @@ export function StylePanel({
     fontTab === 'english' ? config.englishFont : config.arabicFont;
   const activeCustomFont =
     fontTab === 'english' ? config.customEnglishFont : config.customArabicFont;
+  const isCursiveEnglish =
+    !config.customEnglishFont && CURSIVE_CONNECTED_FONTS.has(config.englishFont);
 
   const handleFontFile = async (
     script: 'english' | 'arabic',
@@ -556,21 +559,84 @@ export function StylePanel({
           </p>
         </div>
 
-        <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
+        <label
+          className={`flex items-start gap-2.5 pt-1 ${
+            isCursiveEnglish ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+          }`}
+        >
           <input
             type="checkbox"
             checked={config.glyphVariantMixing}
+            disabled={isCursiveEnglish}
             onChange={(e) =>
               onUpdateConfig({ glyphVariantMixing: e.target.checked })
+            }
+            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
+          />
+          <div>
+            <span className="block text-xs font-medium text-[#374151]">
+              Multi-Variant Glyph Mixing
+              {isCursiveEnglish && (
+                <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                  (print Latin only)
+                </span>
+              )}
+            </span>
+            <span className="block text-[11px] text-[#6B7280]">
+              {isCursiveEnglish
+                ? 'Disabled for connected cursive fonts to preserve letter joins.'
+                : 'Subtly alternates monoline companion glyphs on repeated lowercase letters.'}
+            </span>
+          </div>
+        </label>
+
+        <label
+          className={`flex items-start gap-2.5 pt-1 ${
+            isCursiveEnglish ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+          }`}
+        >
+          <input
+            type="checkbox"
+            checked={config.latinGlyphWarp}
+            disabled={isCursiveEnglish}
+            onChange={(e) =>
+              onUpdateConfig({ latinGlyphWarp: e.target.checked })
+            }
+            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
+          />
+          <div>
+            <span className="block text-xs font-medium text-[#374151]">
+              Per-Glyph Shape Warp
+              <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                {isCursiveEnglish ? '(print Latin only)' : '(prototype)'}
+              </span>
+            </span>
+            <span className="block text-[11px] text-[#6B7280]">
+              {isCursiveEnglish
+                ? 'Disabled for connected cursive fonts to preserve letter joins.'
+                : 'Applies smooth slant, taper, and stem-bow variation to each print Latin glyph. Arabic unchanged.'}
+            </span>
+          </div>
+        </label>
+
+        <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.latinInkTexture}
+            onChange={(e) =>
+              onUpdateConfig({ latinInkTexture: e.target.checked })
             }
             className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] cursor-pointer"
           />
           <div>
             <span className="block text-xs font-medium text-[#374151]">
-              Multi-Variant Glyph Mixing
+              Ballpoint Ink Texture
+              <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                (Latin only)
+              </span>
             </span>
             <span className="block text-[11px] text-[#6B7280]">
-              Subtly alternates monoline companion glyphs on repeated lowercase letters.
+              Adds fine ballpoint grain and subtle darkness variation inside Latin letter strokes in the chosen ink color. Arabic unchanged.
             </span>
           </div>
         </label>

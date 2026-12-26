@@ -138,6 +138,8 @@ export interface HandwritingConfig {
   terminalVariation: number; // 0 - 1 (natural pen-down / pen-lift endings)
   edgeRoughness: number; // 0 - 1 (restrained micro-irregularity)
   glyphVariantMixing: boolean;
+  latinGlyphWarp: boolean; // Prototype Option 2: smooth per-glyph warp on non-cursive Latin only
+  latinInkTexture: boolean; // Optional ballpoint grain & darkness variation inside Latin strokes
   randomSeed: number;
 
   // Global Spacing & Margins
