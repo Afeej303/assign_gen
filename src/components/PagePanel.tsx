@@ -368,7 +368,7 @@ export function PagePanel({ config, onUpdateConfig }: PagePanelProps) {
               value={config.scanBrightness ?? -0.06}
               displayValue={`${(config.scanBrightness ?? -0.06) > 0 ? '+' : ''}${Math.round((config.scanBrightness ?? -0.06) * 100)}%`}
               min={-0.3}
-              max={0.1}
+              max={0.5}
               step={0.01}
               onChange={(v) => onUpdateConfig({ scanBrightness: v })}
             />

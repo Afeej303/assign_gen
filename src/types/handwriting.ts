@@ -209,7 +209,7 @@ export interface HandwritingConfig {
   scanColorShift: number; // 0 - 1 subtle warm/cool scanner color cast shift
   scanVignette: number; // 0 - 1
   scanContrast: number; // 0 - 1
-  scanBrightness: number; // -0.30 to +0.10 (default -0.06), range-preserving whole-page brightness
+  scanBrightness: number; // -0.30 to +0.50 (default -0.06), range-preserving whole-page brightness
   scanRotation: number; // 0 - 2.5 degrees max
   scanBlur: number; // 0 - 0.5 px subtle optical softness (0 = razor crisp)
   pdfJpegQuality: number; // 0.72 - 0.92 (used only when scanEnabled = true)

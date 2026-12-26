@@ -3212,7 +3212,7 @@ export function applyScannedPostProcess(
   const pageHeight = sourceCanvas.height;
   const rng = createSeededRng(pageSeed + 9973);
   const colorShiftEarly = Math.max(0, Math.min(1, config.scanColorShift ?? 0.26));
-  const scanBrightness = Math.max(-0.3, Math.min(0.1, config.scanBrightness ?? -0.06));
+  const scanBrightness = Math.max(-0.3, Math.min(0.5, config.scanBrightness ?? -0.06));
   const needsScanPixelRead =
     config.scanNoise > 0.01 ||
     config.scanContrast > 0.01 ||
