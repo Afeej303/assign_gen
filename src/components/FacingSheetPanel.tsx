@@ -9,16 +9,18 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { INK_SWATCHES } from '../constants/fontsAndPresets';
+import { MY_HANDWRITING_FONT } from '../constants/fontsAndPresets';
 import type {
   FacingSheetConfig,
   FacingSheetField,
   FacingSheetStyle,
   FacingSheetTemplate,
 } from '../types/facingSheet';
+import type { HandwritingConfig } from '../types/handwriting';
 
 interface FacingSheetPanelProps {
   config: FacingSheetConfig;
+  documentConfig: HandwritingConfig;
   templates: FacingSheetTemplate[];
   hasSheetImage: boolean;
   hasSignatureImage: boolean;
@@ -44,6 +46,7 @@ interface FacingSheetPanelProps {
 
 export function FacingSheetPanel({
   config,
+  documentConfig,
   templates,
   hasSheetImage,
   hasSignatureImage,
@@ -220,7 +223,7 @@ export function FacingSheetPanel({
             <p className="text-[11px] text-[#6B7280]">
               {hasSheetImage && sheetDimensions
                 ? `${sheetDimensions.width} × ${sheetDimensions.height} px · fitted to A4`
-                : 'Fitted to A4 without stretching or paper effects'}
+                : 'Fitted to A4 · matches content-page paper & scan effects'}
             </p>
           </div>
           <button
@@ -344,7 +347,7 @@ export function FacingSheetPanel({
           {config.fields.map((field) => {
             const isSelected = selectedFieldId === field.id;
             const isOverflowing = overflowingFields.includes(field.label);
-            const effSize = field.fontSize ?? config.style.fontSize;
+            const effSize = field.fontSize ?? documentConfig.baseFontSize;
             return (
               <div
                 key={field.id}
@@ -428,15 +431,15 @@ export function FacingSheetPanel({
 
       <hr className="border-[#E4E6EB]" />
 
-      {/* Separate My Handwriting Controls */}
-      <section className="space-y-3">
+      {/* Synced Style & Effects Summary */}
+      <section className="space-y-2.5">
         <div className="flex items-center justify-between">
           <div>
             <h3 className="text-xs font-semibold text-[#111827]">
-              Facing Sheet Handwriting
+              Style &amp; Page Effects
             </h3>
             <p className="text-[10px] text-[#6B7280]">
-              Independent from the Style tab
+              Synced from the Style &amp; Page tabs
             </p>
           </div>
           <button
@@ -450,158 +453,68 @@ export function FacingSheetPanel({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <label htmlFor="slider-fs-size" className="font-medium text-[#374151]">
-                Default Size
-              </label>
-              <span className="font-mono tabular-nums text-[#4B5563]">
-                {config.style.fontSize}px
-              </span>
+        {(() => {
+          const activeEnFont =
+            documentConfig.customEnglishFont?.name ?? documentConfig.englishFont;
+          const activeArFont =
+            documentConfig.customArabicFont?.name ?? documentConfig.arabicFont;
+          const isMh =
+            !documentConfig.customEnglishFont &&
+            documentConfig.englishFont === MY_HANDWRITING_FONT;
+          const activeEffects: string[] = [];
+          if (documentConfig.paperGrain > 0.01) {
+            activeEffects.push(`Grain ${Math.round(documentConfig.paperGrain * 100)}%`);
+          }
+          if (documentConfig.edgeWear > 0.001) {
+            activeEffects.push(`Edge wear ${Math.round(documentConfig.edgeWear * 100)}%`);
+          }
+          if (documentConfig.spineLighting > 0.01) {
+            activeEffects.push(`Lighting ${Math.round(documentConfig.spineLighting * 100)}%`);
+          }
+          if (documentConfig.scanEnabled) {
+            activeEffects.push('Scan FX');
+          }
+
+          return (
+            <div className="rounded-lg border border-[#E4E6EB] bg-[#FAFAFB] p-2.5 space-y-2 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#6B7280]">English font</span>
+                <span className="font-medium text-[#111827] truncate">{activeEnFont}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#6B7280]">Arabic font</span>
+                <span className="font-medium text-[#111827] truncate">{activeArFont}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#6B7280]">Ink &amp; size</span>
+                <span className="inline-flex items-center gap-1.5 font-mono text-[#111827]">
+                  <span
+                    className="w-3 h-3 rounded-full border border-black/15 shrink-0"
+                    style={{ backgroundColor: documentConfig.inkColor }}
+                  />
+                  <span>{documentConfig.inkColor.toUpperCase()}</span>
+                  <span className="text-[#9CA3AF]">·</span>
+                  <span>{documentConfig.baseFontSize}px</span>
+                  {isMh && (
+                    <>
+                      <span className="text-[#9CA3AF]">·</span>
+                      <span>{(documentConfig.myHandwritingStrokeWidth ?? 7).toFixed(1)}px</span>
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#E4E6EB]">
+                <span className="text-[#6B7280] shrink-0">Effects</span>
+                <span className="text-right text-[#374151]">
+                  {activeEffects.length > 0 ? activeEffects.join(' · ') : 'None (clean page)'}
+                </span>
+              </div>
+              <p className="text-[10px] text-[#6B7280]">
+                Edit fonts, stroke tuning, ink, paper grain, lighting, and scan effects in the Style and Page tabs. Notebook ruling lines are not drawn over the form.
+              </p>
             </div>
-            <input
-              id="slider-fs-size"
-              type="range"
-              min={16}
-              max={56}
-              step={1}
-              value={config.style.fontSize}
-              onChange={(e) => onUpdateStyle({ fontSize: parseInt(e.target.value, 10) })}
-              className="studio-slider"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <label htmlFor="slider-fs-stroke-width" className="font-medium text-[#374151]">
-                Stroke Width
-              </label>
-              <span className="font-mono tabular-nums text-[#4B5563]">
-                {config.style.strokeWidth.toFixed(1)}px
-              </span>
-            </div>
-            <input
-              id="slider-fs-stroke-width"
-              type="range"
-              min={2.5}
-              max={14}
-              step={0.1}
-              value={config.style.strokeWidth}
-              onChange={(e) => onUpdateStyle({ strokeWidth: parseFloat(e.target.value) })}
-              className="studio-slider"
-            />
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="font-medium text-[#374151]">Ink Color</span>
-            <span className="font-mono uppercase text-[#6B7280]">
-              {config.style.inkColor}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {INK_SWATCHES.map((swatch) => {
-              const active =
-                config.style.inkColor.toLowerCase() === swatch.hex.toLowerCase();
-              return (
-                <button
-                  key={swatch.hex}
-                  type="button"
-                  title={swatch.name}
-                  onClick={() => onUpdateStyle({ inkColor: swatch.hex })}
-                  className={`w-6 h-6 rounded-full border cursor-pointer transition-transform ${
-                    active
-                      ? 'ring-2 ring-offset-1 ring-[#1E3A8A] scale-105 border-white'
-                      : 'border-black/15 hover:scale-105'
-                  }`}
-                  style={{ backgroundColor: swatch.hex }}
-                />
-              );
-            })}
-            <label className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-[#374151] border border-[#D1D5DB] rounded bg-white cursor-pointer">
-              <input
-                type="color"
-                value={config.style.inkColor}
-                onChange={(e) => onUpdateStyle({ inkColor: e.target.value })}
-                className="w-3.5 h-3.5 border-0 p-0 bg-transparent cursor-pointer"
-              />
-              <span>Pick</span>
-            </label>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <label htmlFor="slider-fs-letter-var" className="font-medium text-[#374151]">
-                Letter Gap Var
-              </label>
-              <span className="font-mono tabular-nums text-[#4B5563]">
-                ±{Math.round(config.style.letterGapVariation * 100)}%
-              </span>
-            </div>
-            <input
-              id="slider-fs-letter-var"
-              type="range"
-              min={0}
-              max={0.8}
-              step={0.02}
-              value={config.style.letterGapVariation}
-              onChange={(e) =>
-                onUpdateStyle({ letterGapVariation: parseFloat(e.target.value) })
-              }
-              className="studio-slider"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <label htmlFor="slider-fs-word-var" className="font-medium text-[#374151]">
-                Word Gap Var
-              </label>
-              <span className="font-mono tabular-nums text-[#4B5563]">
-                ±{Math.round(config.style.wordGapVariation * 100)}%
-              </span>
-            </div>
-            <input
-              id="slider-fs-word-var"
-              type="range"
-              min={0}
-              max={0.8}
-              step={0.02}
-              value={config.style.wordGapVariation}
-              onChange={(e) =>
-                onUpdateStyle({ wordGapVariation: parseFloat(e.target.value) })
-              }
-              className="studio-slider"
-            />
-          </div>
-        </div>
-
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-[11px]">
-            <label htmlFor="slider-fs-jitter" className="font-medium text-[#374151]">
-              Baseline Jitter
-            </label>
-            <span className="font-mono tabular-nums text-[#4B5563]">
-              {config.style.baselineJitter.toFixed(1)}px
-            </span>
-          </div>
-          <input
-            id="slider-fs-jitter"
-            type="range"
-            min={0}
-            max={6}
-            step={0.2}
-            value={config.style.baselineJitter}
-            onChange={(e) =>
-              onUpdateStyle({ baselineJitter: parseFloat(e.target.value) })
-            }
-            className="studio-slider"
-          />
-        </div>
+          );
+        })()}
       </section>
 
       <hr className="border-[#E4E6EB]" />

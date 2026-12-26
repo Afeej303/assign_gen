@@ -39,6 +39,7 @@ import {
   type ResolvedSpacing,
 } from './spacingResolver';
 import { releaseCanvas } from './canvasDiagnostics';
+import { detectTextDirection } from './documentParser';
 import type {
   BlockSpacingOverrides,
   BlockType,
@@ -1541,10 +1542,9 @@ function getPaperGrainTile(seed: number, intensity: number): HTMLCanvasElement {
   return tile;
 }
 
-function drawPhysicalPaperAndRuling(
+export function drawPaperGrainSurface(
   ctx: CanvasRenderingContext2D,
   config: HandwritingConfig,
-  page: PaginatedPage,
   pageSeed: number
 ) {
   ctx.fillStyle = config.paperColor;
@@ -1575,6 +1575,15 @@ function drawPhysicalPaperAndRuling(
     }
     ctx.restore();
   }
+}
+
+function drawPhysicalPaperAndRuling(
+  ctx: CanvasRenderingContext2D,
+  config: HandwritingConfig,
+  page: PaginatedPage,
+  pageSeed: number
+) {
+  drawPaperGrainSurface(ctx, config, pageSeed);
 
   if (config.showRuledLines) {
     ctx.save();
@@ -1630,10 +1639,10 @@ function drawPhysicalPaperAndRuling(
   }
 }
 
-function drawLightingAndSpineShadows(
+export function drawLightingAndSpineShadows(
   ctx: CanvasRenderingContext2D,
   config: HandwritingConfig,
-  page: PaginatedPage
+  page: Pick<PaginatedPage, 'hasLtr' | 'hasRtl'>
 ) {
   if (config.spineLighting <= 0.01) return;
 
@@ -2152,7 +2161,7 @@ function edgeWearNoise2D(x: number, y: number, salt: number): number {
  * - Protects thin 1-2px necks, punctuation dots, and tiny strokes so nothing breaks
  *   or disappears.
  */
-function applyEdgeWear(
+export function applyEdgeWear(
   canvas: HTMLCanvasElement,
   edgeWear: number,
   renderScale: number,
@@ -3165,7 +3174,7 @@ function drawReverseBleedThrough(
   releaseCanvas(blurCanvas);
 }
 
-function downscaleCanvas(
+export function downscaleCanvas(
   source: HTMLCanvasElement,
   targetWidth: number,
   targetHeight: number
@@ -3193,7 +3202,7 @@ function downscaleCanvas(
  * and tilt) are parameterized in logical 1240×1754 coordinates so supersampled
  * preview (150 DPI) and export (300 DPI) match faithfully.
  */
-function applyScannedPostProcess(
+export function applyScannedPostProcess(
   sourceCanvas: HTMLCanvasElement,
   config: HandwritingConfig,
   internalScale: number,
@@ -3674,6 +3683,23 @@ export interface RenderResult {
   missingGlyphChars: string[];
 }
 
+export function resolveRenderScale(
+  config: HandwritingConfig,
+  targetDpi: 150 | 300
+): number {
+  const outputScale = targetDpi / PREVIEW_DPI;
+  // Internal canvas scaling:
+  // - Preview (150 DPI): 2.0× (2480×3508 = 8.70 MP) both with and without Edge Wear —
+  //   halves memory vs 3.0× while preserving fine Edge Wear erosion detail.
+  // - Export (300 DPI): 2.5× (3100×4385 = 13.59 MP) — strictly under the 16 MP browser
+  //   canvas ceiling while retaining crisp supersampled anti-aliasing & Edge Wear.
+  const useEdgeWear = (config.edgeWear ?? 0) > 0.001;
+  const MAX_INTERNAL_EXPORT_SCALE = 2.5;
+  return targetDpi === PREVIEW_DPI
+    ? 2.0
+    : Math.min(MAX_INTERNAL_EXPORT_SCALE, useEdgeWear ? 2.5 : outputScale * 1.5);
+}
+
 export function renderDocumentToCanvases(
   lines: DocumentLine[],
   overrides: Record<number, LineOverride>,
@@ -3685,17 +3711,8 @@ export function renderDocumentToCanvases(
   const outputWidth = Math.round(LOGICAL_WIDTH * outputScale);
   const outputHeight = Math.round(LOGICAL_HEIGHT * outputScale);
 
-  // Internal canvas scaling:
-  // - Preview (150 DPI): 2.0× (2480×3508 = 8.70 MP) both with and without Edge Wear —
-  //   halves memory vs 3.0× while preserving fine Edge Wear erosion detail.
-  // - Export (300 DPI): 2.5× (3100×4385 = 13.59 MP) — strictly under the 16 MP browser
-  //   canvas ceiling while retaining crisp supersampled anti-aliasing & Edge Wear.
   const useEdgeWear = (config.edgeWear ?? 0) > 0.001;
-  const MAX_INTERNAL_EXPORT_SCALE = 2.5;
-  const renderScale =
-    targetDpi === PREVIEW_DPI
-      ? 2.0
-      : Math.min(MAX_INTERNAL_EXPORT_SCALE, useEdgeWear ? 2.5 : outputScale * 1.5);
+  const renderScale = resolveRenderScale(config, targetDpi);
   const pageWidth = Math.round(LOGICAL_WIDTH * renderScale);
   const pageHeight = Math.round(LOGICAL_HEIGHT * renderScale);
 
@@ -3978,4 +3995,495 @@ export function renderDocumentToCanvases(
     : [];
 
   return { canvases, pagesMeta, missingGlyphChars };
+}
+
+export interface FacingSheetFieldInput {
+  id: string;
+  label: string;
+  value: string;
+  xPct: number;
+  yPct: number;
+  fontSize?: number;
+}
+
+export interface FacingSheetFieldBoxResult {
+  id: string;
+  label: string;
+  xPct: number;
+  yPct: number;
+  widthPct: number;
+  heightPct: number;
+  overflows: boolean;
+}
+
+export interface FacingSheetCompositeResult {
+  canvas: HTMLCanvasElement;
+  missingGlyphChars: string[];
+  overflowingFields: string[];
+  fieldBoxes: FacingSheetFieldBoxResult[];
+  signatureBox: {
+    xPct: number;
+    yPct: number;
+    widthPct: number;
+    heightPct: number;
+    overflows: boolean;
+  } | null;
+  layerErrors: string[];
+}
+
+/**
+ * Renders a complete A4 Facing Sheet using the EXACT same fonts, tuned Style/Page
+ * handwriting controls, ink deposition, Edge Wear, paper grain, lighting shadows,
+ * and scan post-processing as content pages — without notebook ruled/margin lines.
+ * The uploaded signature stays clean (no ink wear or distortion).
+ */
+export function renderFacingSheetComposite(
+  fields: FacingSheetFieldInput[],
+  documentConfig: HandwritingConfig,
+  facingSeed: number,
+  sheetImg: HTMLImageElement | null,
+  signatureCanvas: HTMLCanvasElement | null,
+  signaturePlacement: { xPct: number; yPct: number; widthPct: number } | null,
+  signatureAspect: number,
+  glyphData: LoadedGlyphData | null,
+  targetDpi: 150 | 300 = PREVIEW_DPI
+): FacingSheetCompositeResult {
+  const outputScale = targetDpi / PREVIEW_DPI;
+  const outputWidth = Math.round(LOGICAL_WIDTH * outputScale);
+  const outputHeight = Math.round(LOGICAL_HEIGHT * outputScale);
+
+  const renderScale = resolveRenderScale(documentConfig, targetDpi);
+  const pageWidth = Math.round(LOGICAL_WIDTH * renderScale);
+  const pageHeight = Math.round(LOGICAL_HEIGHT * renderScale);
+  const penProfile = getPenProfile(documentConfig.penProfile);
+  const seed = facingSeed | 0;
+  const pageSeed = seed * 1009 + 7919;
+
+  const layerErrors: string[] = [];
+  const overflowingFields: string[] = [];
+  const fieldBoxes: FacingSheetFieldBoxResult[] = [];
+
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = 10;
+  measureCanvas.height = 10;
+  const measureCtx = measureCanvas.getContext('2d');
+  if (!measureCtx) {
+    const empty = document.createElement('canvas');
+    empty.width = outputWidth;
+    empty.height = outputHeight;
+    return {
+      canvas: empty,
+      missingGlyphChars: [],
+      overflowingFields: [],
+      fieldBoxes: [],
+      signatureBox: null,
+      layerErrors: ['Canvas 2D context is unavailable.'],
+    };
+  }
+
+  const useEdgeWear = (documentConfig.edgeWear ?? 0) > 0.001;
+  const needsInkDeposition =
+    documentConfig.edgeRoughness > 0.01 ||
+    documentConfig.pressureVariation > 0.01 ||
+    documentConfig.inkFlowVariation > 0.01 ||
+    documentConfig.inkAccumulation > 0.01 ||
+    documentConfig.terminalVariation > 0.01 ||
+    documentConfig.paperGrain > 0.01;
+
+  const glyphCtx: GlyphLayoutContext | undefined =
+    glyphData?.manifest &&
+    !documentConfig.customEnglishFont &&
+    documentConfig.englishFont === MY_HANDWRITING_FONT
+      ? {
+          data: glyphData,
+          variantMap: buildVariantMap(glyphData.manifest),
+          lastVariantByChar: new Map<string, number>(),
+          rng: createGlyphRng(seed * 7919 + 13),
+          missingChars: new Set<string>(),
+        }
+      : undefined;
+
+  // Plan visual lines for all fields first so we only allocate needed offscreen layers
+  interface PlannedFieldLine {
+    field: FacingSheetFieldInput;
+    fieldIndex: number;
+    direction: TextDirection;
+    fontSize: number;
+    startX: number;
+    baseY: number;
+    fieldConfig: HandwritingConfig;
+    visualLines: WrappedVisualLine[];
+  }
+  const plannedFields: PlannedFieldLine[] = [];
+  let hasGlyphLines = false;
+  let hasNonGlyphLtr = false;
+  let hasRtlLines = false;
+
+  fields.forEach((field, fieldIndex) => {
+    const text = field.value ?? '';
+    const fieldFontSize = Math.max(
+      14,
+      Math.min(64, field.fontSize ?? documentConfig.baseFontSize)
+    );
+    const startX = field.xPct * LOGICAL_WIDTH;
+    const baseY = field.yPct * LOGICAL_HEIGHT;
+
+    if (!text.trim()) {
+      fieldBoxes.push({
+        id: field.id,
+        label: field.label,
+        xPct: field.xPct,
+        yPct: field.yPct,
+        widthPct: Math.max(0.12, (field.label.length * fieldFontSize * 0.45) / LOGICAL_WIDTH),
+        heightPct: (fieldFontSize * 0.95) / LOGICAL_HEIGHT,
+        overflows: false,
+      });
+      return;
+    }
+
+    const direction = detectTextDirection(text);
+    const fieldConfig: HandwritingConfig = {
+      ...documentConfig,
+      randomSeed: seed,
+      baseFontSize: fieldFontSize,
+      marginX: 0,
+      baseLineSpacing: fieldFontSize * 1.45,
+      headingLineSpacing: 1,
+      normalLineSpacing: 1,
+      blankLineSpacing: 1,
+    };
+
+    const docLine: DocumentLine = {
+      index: fieldIndex,
+      blockType: 'paragraph',
+      direction,
+      runs: [{ text, bold: false, italic: false, underline: false }],
+      plainText: text,
+      rawLine: text,
+    };
+
+    try {
+      const wrapped = wrapRunsForLine(
+        measureCtx,
+        docLine,
+        undefined,
+        fieldConfig,
+        penProfile,
+        glyphCtx
+      );
+      const nonBlank = wrapped.filter((vl) => vl.blockType !== 'blank' && vl.runs.length > 0);
+      if (nonBlank.length === 0) return;
+
+      for (const vl of nonBlank) {
+        if (vl.direction === 'rtl') hasRtlLines = true;
+        else if (vl.glyphLine && glyphData) hasGlyphLines = true;
+        else hasNonGlyphLtr = true;
+      }
+
+      plannedFields.push({
+        field,
+        fieldIndex,
+        direction,
+        fontSize: fieldFontSize,
+        startX,
+        baseY,
+        fieldConfig,
+        visualLines: nonBlank,
+      });
+    } catch (err) {
+      layerErrors.push(
+        `Field "${field.label}" failed to wrap: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  });
+
+  releaseCanvas(measureCanvas);
+
+  const needsInkCanvas = hasRtlLines || hasNonGlyphLtr;
+  const useLatinTexture = documentConfig.latinInkTexture && hasNonGlyphLtr;
+
+  let inkCanvas: HTMLCanvasElement | null = null;
+  let inkCtx: CanvasRenderingContext2D | null = null;
+  if (needsInkCanvas) {
+    inkCanvas = document.createElement('canvas');
+    inkCanvas.width = pageWidth;
+    inkCanvas.height = pageHeight;
+    inkCtx = inkCanvas.getContext(
+      '2d',
+      needsInkDeposition || useEdgeWear ? { willReadFrequently: true } : undefined
+    );
+    if (inkCtx) inkCtx.scale(renderScale, renderScale);
+  }
+
+  let latinCanvas: HTMLCanvasElement | null = null;
+  let latinCtx: CanvasRenderingContext2D | null = null;
+  if (useLatinTexture) {
+    latinCanvas = document.createElement('canvas');
+    latinCanvas.width = pageWidth;
+    latinCanvas.height = pageHeight;
+    latinCtx = latinCanvas.getContext('2d', { willReadFrequently: true });
+    if (latinCtx) latinCtx.scale(renderScale, renderScale);
+  }
+
+  let glyphCanvas: HTMLCanvasElement | null = null;
+  let glyphLayerCtx: CanvasRenderingContext2D | null = null;
+  if (hasGlyphLines && glyphData) {
+    glyphCanvas = document.createElement('canvas');
+    glyphCanvas.width = pageWidth;
+    glyphCanvas.height = pageHeight;
+    glyphLayerCtx = glyphCanvas.getContext(
+      '2d',
+      useEdgeWear ? { willReadFrequently: true } : undefined
+    );
+    if (glyphLayerCtx) glyphLayerCtx.scale(renderScale, renderScale);
+  }
+
+  // Render each field onto its exact matching content-page ink layer
+  for (const pf of plannedFields) {
+    try {
+      let curY = pf.baseY;
+      let maxWidthPx = 0;
+      let minTopPx = pf.baseY - pf.fontSize * 0.72;
+      let maxBotPx = pf.baseY + pf.fontSize * 0.16;
+
+      for (const vl of pf.visualLines) {
+        const lineSeed =
+          seed * 31337 + pf.fieldIndex * 997 + (vl.sublineIndex ?? 0) * 53;
+        const lineRng = createSeededRng(lineSeed);
+
+        const vlWidth = Math.max(0, vl.measuredWidth);
+        if (vlWidth > maxWidthPx) maxWidthPx = vlWidth;
+        minTopPx = Math.min(minTopPx, curY - vl.fontSize * 0.72);
+        maxBotPx = Math.max(maxBotPx, curY + vl.fontSize * 0.22);
+
+        if (vl.direction === 'rtl' && inkCtx) {
+          // Anchor RTL visual left edge near startX while keeping native RTL shaping & kerning
+          inkCtx.save();
+          inkCtx.translate(pf.startX + vlWidth - LOGICAL_WIDTH, 0);
+          renderRtlVisualLine(inkCtx, vl, curY, pf.fieldConfig, penProfile, lineSeed, lineRng);
+          inkCtx.restore();
+        } else if (vl.glyphLine && glyphLayerCtx && glyphData) {
+          glyphLayerCtx.save();
+          glyphLayerCtx.translate(pf.startX, 0);
+          renderMyHandwritingVisualLine(
+            glyphLayerCtx,
+            vl,
+            curY,
+            pf.fieldConfig,
+            penProfile,
+            glyphData,
+            lineSeed
+          );
+          glyphLayerCtx.restore();
+        } else if (latinCtx ?? inkCtx) {
+          const targetCtx = (latinCtx ?? inkCtx)!;
+          targetCtx.save();
+          targetCtx.translate(pf.startX, 0);
+          renderLtrVisualLine(
+            targetCtx,
+            vl,
+            curY,
+            pf.fieldConfig,
+            penProfile,
+            lineSeed,
+            lineRng,
+            renderScale
+          );
+          targetCtx.restore();
+        }
+
+        curY += vl.lineAdvance;
+      }
+
+      const minLeftPx = pf.startX;
+      const maxRightPx = pf.startX + maxWidthPx;
+      const overflows =
+        minLeftPx < 4 ||
+        maxRightPx > LOGICAL_WIDTH - 4 ||
+        minTopPx < 4 ||
+        maxBotPx > LOGICAL_HEIGHT - 4;
+      if (overflows) overflowingFields.push(pf.field.label);
+
+      fieldBoxes.push({
+        id: pf.field.id,
+        label: pf.field.label,
+        xPct: pf.field.xPct,
+        yPct: pf.field.yPct,
+        widthPct: Math.max(0.06, maxWidthPx / LOGICAL_WIDTH),
+        heightPct: Math.max(0.02, (maxBotPx - minTopPx) / LOGICAL_HEIGHT),
+        overflows,
+      });
+    } catch (err) {
+      layerErrors.push(
+        `Field "${pf.field.label}" failed to draw: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  // Exact same ink texture, deposition, and Edge Wear pipeline as content pages
+  if (latinCanvas && latinCtx) {
+    applyBallpointInkTexture(latinCanvas, {
+      tool: documentConfig.tool,
+      renderScale,
+      pageSeed,
+    });
+    if (inkCtx) {
+      inkCtx.save();
+      inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+      inkCtx.drawImage(latinCanvas, 0, 0);
+      inkCtx.restore();
+    }
+    releaseCanvas(latinCanvas);
+  }
+  if (inkCanvas && needsInkCanvas && needsInkDeposition) {
+    applyStrokeAwareInkDeposition(inkCanvas, {
+      edgeRoughness: documentConfig.edgeRoughness,
+      pressureVariation: documentConfig.pressureVariation,
+      inkFlowVariation: documentConfig.inkFlowVariation,
+      inkAccumulation: documentConfig.inkAccumulation,
+      terminalVariation: documentConfig.terminalVariation,
+      paperGrain: documentConfig.paperGrain,
+      tool: documentConfig.tool,
+      penProfile,
+      renderScale,
+      pageSeed,
+    });
+  }
+  if (useEdgeWear) {
+    if (inkCanvas) {
+      applyEdgeWear(inkCanvas, documentConfig.edgeWear, renderScale, pageSeed);
+    }
+    if (glyphCanvas) {
+      applyEdgeWear(glyphCanvas, documentConfig.edgeWear, renderScale, pageSeed + 17);
+    }
+  }
+
+  // Composite onto page canvas: paper grain -> multiplied form -> ink -> glyph -> clean signature -> lighting -> scan
+  const sheetCanvas = document.createElement('canvas');
+  sheetCanvas.width = pageWidth;
+  sheetCanvas.height = pageHeight;
+  const ctx = sheetCanvas.getContext('2d');
+  if (!ctx) {
+    releaseCanvas(inkCanvas);
+    releaseCanvas(glyphCanvas);
+    releaseCanvas(sheetCanvas);
+    const empty = document.createElement('canvas');
+    empty.width = outputWidth;
+    empty.height = outputHeight;
+    return {
+      canvas: empty,
+      missingGlyphChars: glyphCtx ? Array.from(glyphCtx.missingChars).sort() : [],
+      overflowingFields,
+      fieldBoxes,
+      signatureBox: null,
+      layerErrors: [...layerErrors, 'Canvas 2D context is unavailable.'],
+    };
+  }
+
+  ctx.save();
+  ctx.scale(renderScale, renderScale);
+  drawPaperGrainSurface(ctx, documentConfig, pageSeed);
+
+  if (sheetImg && sheetImg.complete && sheetImg.naturalWidth > 0 && sheetImg.naturalHeight > 0) {
+    try {
+      const srcAspect = sheetImg.naturalWidth / sheetImg.naturalHeight;
+      const dstAspect = LOGICAL_WIDTH / LOGICAL_HEIGHT;
+      let drawW = LOGICAL_WIDTH;
+      let drawH = LOGICAL_HEIGHT;
+      let drawX = 0;
+      let drawY = 0;
+      if (srcAspect > dstAspect) {
+        drawH = LOGICAL_WIDTH / srcAspect;
+        drawY = (LOGICAL_HEIGHT - drawH) * 0.5;
+      } else {
+        drawW = LOGICAL_HEIGHT * srcAspect;
+        drawX = (LOGICAL_WIDTH - drawW) * 0.5;
+      }
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.drawImage(sheetImg, drawX, drawY, drawW, drawH);
+      ctx.restore();
+    } catch (err) {
+      layerErrors.push(
+        `Sheet image failed to draw: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  ctx.restore();
+
+  if (inkCanvas) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.drawImage(inkCanvas, 0, 0);
+    ctx.restore();
+    releaseCanvas(inkCanvas);
+    inkCanvas = null;
+  }
+
+  if (glyphCanvas) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(glyphCanvas, 0, 0);
+    ctx.restore();
+    releaseCanvas(glyphCanvas);
+    glyphCanvas = null;
+  }
+
+  // Clean signature with zero handwriting wear/variation
+  let signatureBox: FacingSheetCompositeResult['signatureBox'] = null;
+  if (signatureCanvas && signaturePlacement && signatureCanvas.width > 0 && signatureCanvas.height > 0) {
+    try {
+      const sigW = Math.max(24, signaturePlacement.widthPct * LOGICAL_WIDTH);
+      const sigH = sigW * signatureAspect;
+      const sigX = signaturePlacement.xPct * LOGICAL_WIDTH - sigW * 0.5;
+      const sigY = signaturePlacement.yPct * LOGICAL_HEIGHT - sigH * 0.5;
+      ctx.save();
+      ctx.scale(renderScale, renderScale);
+      ctx.drawImage(signatureCanvas, sigX, sigY, sigW, sigH);
+      ctx.restore();
+
+      const overflows =
+        sigX < 0 || sigX + sigW > LOGICAL_WIDTH || sigY < 0 || sigY + sigH > LOGICAL_HEIGHT;
+      signatureBox = {
+        xPct: sigX / LOGICAL_WIDTH,
+        yPct: sigY / LOGICAL_HEIGHT,
+        widthPct: sigW / LOGICAL_WIDTH,
+        heightPct: sigH / LOGICAL_HEIGHT,
+        overflows,
+      };
+    } catch (err) {
+      layerErrors.push(
+        `Signature failed to draw: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  ctx.save();
+  ctx.scale(renderScale, renderScale);
+  drawLightingAndSpineShadows(ctx, documentConfig, {
+    hasLtr: hasNonGlyphLtr || hasGlyphLines || !hasRtlLines,
+    hasRtl: hasRtlLines,
+  });
+  ctx.restore();
+
+  const postProcessed = documentConfig.scanEnabled
+    ? applyScannedPostProcess(sheetCanvas, documentConfig, renderScale, pageSeed)
+    : sheetCanvas;
+  if (postProcessed !== sheetCanvas) {
+    releaseCanvas(sheetCanvas);
+  }
+
+  const finalCanvas = downscaleCanvas(postProcessed, outputWidth, outputHeight);
+  if (finalCanvas !== postProcessed) {
+    releaseCanvas(postProcessed);
+  }
+
+  return {
+    canvas: finalCanvas,
+    missingGlyphChars: glyphCtx ? Array.from(glyphCtx.missingChars).sort() : [],
+    overflowingFields,
+    fieldBoxes,
+    signatureBox,
+    layerErrors,
+  };
 }

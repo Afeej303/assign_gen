@@ -527,11 +527,13 @@ export default function App() {
   // Live Facing Sheet preview render (150 DPI, shares pipeline with 300 DPI export)
   useEffect(() => {
     if (activeTab !== 'facing-sheet') return;
+    const delay = config.scanEnabled ? 105 : 35;
     const handle = window.setTimeout(() => {
       try {
         setFsRenderError(null);
         const res = renderFacingSheetToCanvas(
           facingSheetConfig,
+          config,
           sheetImg,
           signatureImg,
           glyphData?.ready ? glyphData : null,
@@ -545,11 +547,13 @@ export default function App() {
         setFsRenderError(`Facing Sheet render failed: ${msg}`);
         setFsPdfPageWarning(`Preview render error: ${msg}`);
       }
-    }, 35);
+    }, delay);
     return () => window.clearTimeout(handle);
   }, [
     activeTab,
     facingSheetConfig,
+    config,
+    fontsVersion,
     sheetImg,
     signatureImg,
     glyphData,
@@ -925,7 +929,7 @@ export default function App() {
   const handleExportPdf = useCallback(() => {
     const includeFacingSheet = facingSheetConfig.enabled && Boolean(sheetImg);
     if (!hasText && !includeFacingSheet) return;
-    if ((usingMyHandwriting || includeFacingSheet) && (!glyphData || !glyphData.ready)) {
+    if (usingMyHandwriting && (!glyphData || !glyphData.ready)) {
       showToast('Waiting for My Handwriting glyphs to finish loading…');
       return;
     }
@@ -945,6 +949,7 @@ export default function App() {
           ? [
               renderFacingSheetToCanvas(
                 facingSheetConfig,
+                config,
                 sheetImg,
                 signatureImg,
                 glyphData,
@@ -1225,6 +1230,7 @@ export default function App() {
               {activeTab === 'facing-sheet' && (
                 <FacingSheetPanel
                   config={facingSheetConfig}
+                  documentConfig={config}
                   templates={facingSheetTemplates}
                   hasSheetImage={Boolean(sheetImg)}
                   hasSignatureImage={Boolean(signatureImg)}

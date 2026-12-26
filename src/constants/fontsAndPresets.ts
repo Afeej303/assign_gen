@@ -375,7 +375,7 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   inkAccumulation: 0.34,
   terminalVariation: 0.24,
   edgeRoughness: 0.2,
-  edgeWear: 0.55,
+  edgeWear: 0.3,
   underlineWobble: 0.72,
   underlineOffset: 0.42,
   underlineRuler: false,
