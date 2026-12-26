@@ -309,6 +309,9 @@ export function PagePanel({ config, onUpdateConfig }: PagePanelProps) {
 
         {config.scanEnabled && (
           <div className="space-y-3 pt-1">
+            <p className="text-[11px] text-[#6B7280] leading-relaxed">
+              Applied to the final composited page after all text is drawn, rendered at higher resolution and downscaled for smooth anti-aliased ink edges.
+            </p>
             <SliderRow
               id="scan-noise"
               label="Pixel Grain / Noise"
@@ -318,6 +321,26 @@ export function PagePanel({ config, onUpdateConfig }: PagePanelProps) {
               max={1}
               step={0.02}
               onChange={(v) => onUpdateConfig({ scanNoise: v })}
+            />
+            <SliderRow
+              id="scan-lighting"
+              label="Uneven Lighting"
+              value={config.scanLighting ?? 0.28}
+              displayValue={`${Math.round((config.scanLighting ?? 0.28) * 100)}%`}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => onUpdateConfig({ scanLighting: v })}
+            />
+            <SliderRow
+              id="scan-color-shift"
+              label="Color Shift / Sensor Cast"
+              value={config.scanColorShift ?? 0.26}
+              displayValue={`${Math.round((config.scanColorShift ?? 0.26) * 100)}%`}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => onUpdateConfig({ scanColorShift: v })}
             />
             <SliderRow
               id="scan-vignette"
@@ -355,8 +378,8 @@ export function PagePanel({ config, onUpdateConfig }: PagePanelProps) {
               value={config.scanBlur}
               displayValue={`${config.scanBlur.toFixed(2)}px`}
               min={0}
-              max={0.45}
-              step={0.02}
+              max={0.35}
+              step={0.01}
               onChange={(v) => onUpdateConfig({ scanBlur: v })}
             />
             <SliderRow

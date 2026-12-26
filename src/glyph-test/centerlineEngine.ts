@@ -1,11 +1,14 @@
 import { getNormalizedMask, parseHexRgb } from './glyphMask';
 import type {
   CenterlineManifest,
+  EditableStroke,
   GlyphEntry,
   GlyphManifest,
+  GlyphStrokeEdit,
   PrecomputedGlyphCenterline,
   ReversedStrokesMap,
   SerializedStroke,
+  StrokeEditsMap,
 } from './types';
 
 export interface CenterlinePoint {
@@ -24,6 +27,8 @@ export interface CenterlineStroke {
   dotScale: number;
   /** True when user explicitly reversed this stroke's inferred direction */
   reversed?: boolean;
+  /** True when this stroke came from a manual stroke edit so point order stays locked during drag/render */
+  lockOrientation?: boolean;
   /** Human-readable inferred direction summary (e.g. "top→bottom", "CCW loop") */
   directionLabel?: string;
 }
@@ -63,9 +68,14 @@ export const DEFAULT_CENTERLINE_WIDTH_PX = 7.0;
 export const DEFAULT_CENTERLINE_SMOOTHING = 0.45;
 export const DEFAULT_CENTERLINE_PRESSURE = 0.5;
 export const DEFAULT_STROKE_TO_O_RATIO = 0.115;
-export const DEFAULT_TAPER_ENABLED = true;
+export const DEFAULT_TAPER_STRENGTH = 0.35;
+export const DEFAULT_TAPER_LENGTH_PCT = 0.12;
+export const MAX_TAPER_LENGTH_PX = 18.0;
+export const MIN_TAPER_STROKE_LEN_PX = 18.0;
+export const MIN_TAPER_TIP_RATIO = 0.4;
 
 const extractedCache = new Map<string, ExtractedCenterline>();
+const rawExtractedCache = new Map<string, ExtractedCenterline>();
 const renderedCanvasCache = new Map<string, HTMLCanvasElement>();
 const inkProfileCache = new Map<string, GlyphInkProfile>();
 const MAX_RENDERED_CACHE = 2400;
@@ -976,6 +986,47 @@ export function inferAndOrientStroke(stroke: CenterlineStroke, userReversed = fa
     return { ...stroke, reversed: false, directionLabel: 'dot' };
   }
 
+  // Manual stroke edits keep exact user-edited point ordering (never silently flip during drag)
+  if (stroke.lockOrientation) {
+    const rawPts = stroke.points.map((p) => ({ x: p.x, y: p.y }));
+    const pts =
+      stroke.closed &&
+      rawPts.length > 3 &&
+      Math.hypot(rawPts[0].x - rawPts[rawPts.length - 1].x, rawPts[0].y - rawPts[rawPts.length - 1].y) < 1.5
+        ? rawPts.slice(0, -1)
+        : rawPts;
+    const rebuilt = buildArcLengthPoints(pts, stroke.closed);
+    let label = 'stroke';
+    if (stroke.closed && pts.length > 2) {
+      let signedArea = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        signedArea += a.x * b.y - b.x * a.y;
+      }
+      label = signedArea > 0 ? 'CW loop' : 'CCW loop';
+    } else if (pts.length >= 2) {
+      const dx = pts[pts.length - 1].x - pts[0].x;
+      const dy = pts[pts.length - 1].y - pts[0].y;
+      if (Math.abs(dy) < 8) {
+        label = dx >= 0 ? 'left→right' : 'right→left';
+      } else if (Math.abs(dx) < 8) {
+        label = dy >= 0 ? 'top→bottom' : 'bottom→top';
+      } else if (dy > 0) {
+        label = dx >= 0 ? 'top-left→bottom-right' : 'top-right→bottom-left';
+      } else {
+        label = dx >= 0 ? 'bottom-left→top-right' : 'bottom-right→top-left';
+      }
+    }
+    return {
+      ...stroke,
+      points: rebuilt.points,
+      length: rebuilt.length,
+      reversed: Boolean(stroke.reversed),
+      directionLabel: label,
+    };
+  }
+
   let pts = stroke.points.map((p) => ({ x: p.x, y: p.y }));
   let freeStart = stroke.freeStart;
   let freeEnd = stroke.freeEnd;
@@ -1098,9 +1149,308 @@ export function applyStrokeDirections(
 ): ExtractedCenterline {
   const revSet = reversedIndices && reversedIndices.length > 0 ? new Set(reversedIndices) : null;
   const strokes = extracted.strokes.map((s, idx) =>
-    inferAndOrientStroke(s, revSet?.has(idx) ?? false)
+    inferAndOrientStroke(s, revSet ? revSet.has(idx) : Boolean(s.reversed))
   );
   return { ...extracted, strokes };
+}
+
+/**
+ * Heals skeleton junction artifacts across all glyphs (including precomputed centerlines):
+ * 1. Collapses 1–4.5 px Zhang-Suen junction micro-bridges (!freeStart && !freeEnd) and
+ *    tiny dangling junction spurs (<= 4.0 px with one junction end and one free end).
+ * 2. Snaps all incident junction endpoints within each cluster to one exact centroid.
+ * 3. Continues smoothly through junctions as one unbroken stroke where tangents align
+ *    (measured over a wide chord so 1–2 px raster kinks don't break stems in m, n, r, etc.).
+ */
+export function healCenterlineJunctions(rawStrokes: CenterlineStroke[]): {
+  strokes: CenterlineStroke[];
+  collapsedBridges: number;
+  mergedPairs: number;
+} {
+  if (rawStrokes.length <= 1) {
+    return { strokes: rawStrokes.map((s) => ({ ...s })), collapsedBridges: 0, mergedPairs: 0 };
+  }
+
+  // Deep clone working strokes so raw diagnostics stay untouched
+  type WorkStroke = {
+    pts: Pt[];
+    closed: boolean;
+    freeStart: boolean;
+    freeEnd: boolean;
+    isDot: boolean;
+    dotScale: number;
+    length: number;
+    removed: boolean;
+  };
+
+  const work: WorkStroke[] = rawStrokes.map((s) => {
+    const pts = s.points.map((p) => ({ x: p.x, y: p.y }));
+    const { length } = s.isDot || pts.length < 2 ? { length: 0 } : buildArcLengthPoints(pts, s.closed);
+    return {
+      pts,
+      closed: s.closed,
+      freeStart: s.freeStart,
+      freeEnd: s.freeEnd,
+      isDot: s.isDot,
+      dotScale: s.dotScale,
+      length,
+      removed: false,
+    };
+  });
+
+  // Identify tiny junction micro-bridges & dangling micro-spurs
+  let collapsedBridges = 0;
+  const clusterSeeds: Array<Pt> = [];
+  const bridgeEndPts: Array<Pt> = [];
+
+  for (const ws of work) {
+    if (ws.closed || ws.isDot || ws.pts.length < 2) continue;
+    const isBridge = !ws.freeStart && !ws.freeEnd && ws.length <= 4.5;
+    const isTinySpur = (ws.freeStart !== ws.freeEnd) && ws.length <= 4.0;
+    if (isBridge || isTinySpur) {
+      for (const p of [ws.pts[0], ws.pts[ws.pts.length - 1]]) {
+        bridgeEndPts.push({ x: p.x, y: p.y });
+      }
+      ws.removed = true;
+      collapsedBridges++;
+    }
+  }
+
+  // Also gather all junction endpoints (including closed-loop junction anchors)
+  type EpRef = { si: number; atStart: boolean; x: number; y: number };
+  const epRefs: EpRef[] = [];
+  for (let si = 0; si < work.length; si++) {
+    const ws = work[si];
+    if (ws.removed || ws.isDot || ws.pts.length < 2) continue;
+    if (ws.closed) {
+      epRefs.push({ si, atStart: true, x: ws.pts[0].x, y: ws.pts[0].y });
+      continue;
+    }
+    if (!ws.freeStart) {
+      epRefs.push({ si, atStart: true, x: ws.pts[0].x, y: ws.pts[0].y });
+    }
+    if (!ws.freeEnd) {
+      const last = ws.pts[ws.pts.length - 1];
+      epRefs.push({ si, atStart: false, x: last.x, y: last.y });
+    }
+  }
+
+  // Union-find endpoints and bridge endpoints within 3.0 px into exact junction clusters
+  const allPts: Pt[] = [
+    ...epRefs.map((e) => ({ x: e.x, y: e.y })),
+    ...bridgeEndPts,
+  ];
+  for (const p of allPts) clusterSeeds.push(p);
+  const m = clusterSeeds.length;
+  const parent = new Int32Array(m);
+  for (let i = 0; i < m; i++) parent[i] = i;
+  const find = (a: number): number => {
+    while (parent[a] !== a) {
+      parent[a] = parent[parent[a]];
+      a = parent[a];
+    }
+    return a;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+
+  const snapRadius = 3.0;
+  for (let i = 0; i < m; i++) {
+    for (let j = i + 1; j < m; j++) {
+      if (Math.hypot(clusterSeeds[i].x - clusterSeeds[j].x, clusterSeeds[i].y - clusterSeeds[j].y) <= snapRadius) {
+        union(i, j);
+      }
+    }
+  }
+
+  const clusterSums = new Map<number, { sx: number; sy: number; count: number }>();
+  for (let i = 0; i < m; i++) {
+    const r = find(i);
+    const acc = clusterSums.get(r) ?? { sx: 0, sy: 0, count: 0 };
+    acc.sx += clusterSeeds[i].x;
+    acc.sy += clusterSeeds[i].y;
+    acc.count++;
+    clusterSums.set(r, acc);
+  }
+
+  // Snap each incident junction endpoint (open strokes) to the cluster centroid
+  for (let i = 0; i < epRefs.length; i++) {
+    const ep = epRefs[i];
+    const ws = work[ep.si];
+    if (ws.closed) continue;
+    const acc = clusterSums.get(find(i));
+    if (!acc || acc.count < 2) continue;
+    const cx = acc.sx / acc.count;
+    const cy = acc.sy / acc.count;
+    if (ep.atStart) {
+      ws.pts[0] = { x: cx, y: cy };
+    } else {
+      ws.pts[ws.pts.length - 1] = { x: cx, y: cy };
+    }
+  }
+
+  // Helper: outward unit tangent pointing AWAY from the endpoint over a chord of ~10 px
+  const chordTangent = (pts: Pt[], fromStart: boolean, targetDist = 10.0): { dx: number; dy: number } => {
+    const p0 = fromStart ? pts[0] : pts[pts.length - 1];
+    let accum = 0;
+    let pick = p0;
+    if (fromStart) {
+      for (let k = 1; k < pts.length; k++) {
+        accum += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+        pick = pts[k];
+        if (accum >= targetDist) break;
+      }
+    } else {
+      for (let k = pts.length - 2; k >= 0; k--) {
+        accum += Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y);
+        pick = pts[k];
+        if (accum >= targetDist) break;
+      }
+    }
+    const dx = pick.x - p0.x;
+    const dy = pick.y - p0.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return { dx: dx / len, dy: dy / len };
+  };
+
+  // Iteratively merge collinear open stroke pairs meeting at any junction cluster
+  let mergedPairs = 0;
+  for (let pass = 0; pass < 8; pass++) {
+    let didMerge = false;
+
+    const liveEnds: Array<{ si: number; atStart: boolean; x: number; y: number; tx: number; ty: number }> = [];
+    for (let si = 0; si < work.length; si++) {
+      const ws = work[si];
+      if (ws.removed || ws.closed || ws.isDot || ws.pts.length < 2) continue;
+      if (!ws.freeStart) {
+        const t = chordTangent(ws.pts, true, 10);
+        liveEnds.push({ si, atStart: true, x: ws.pts[0].x, y: ws.pts[0].y, tx: t.dx, ty: t.dy });
+      }
+      if (!ws.freeEnd) {
+        const pLast = ws.pts[ws.pts.length - 1];
+        const t = chordTangent(ws.pts, false, 10);
+        liveEnds.push({ si, atStart: false, x: pLast.x, y: pLast.y, tx: t.dx, ty: t.dy });
+      }
+    }
+
+    // Group live junction ends that share the same physical junction (<= 3.2 px)
+    const used = new Uint8Array(liveEnds.length);
+    for (let i = 0; i < liveEnds.length; i++) {
+      if (used[i]) continue;
+      const group: number[] = [i];
+      used[i] = 1;
+      for (let q = 0; q < group.length; q++) {
+        const cur = liveEnds[group[q]];
+        for (let j = 0; j < liveEnds.length; j++) {
+          if (used[j]) continue;
+          const cand = liveEnds[j];
+          if (Math.hypot(cur.x - cand.x, cur.y - cand.y) <= 3.2) {
+            used[j] = 1;
+            group.push(j);
+          }
+        }
+      }
+
+      if (group.length < 2) continue;
+
+      let bestDot = -0.55; // <= ~56 deg deflection smoothly continues through the junction
+      let bestPair: [number, number] | null = null;
+      for (let a = 0; a < group.length; a++) {
+        const eA = liveEnds[group[a]];
+        for (let b = a + 1; b < group.length; b++) {
+          const eB = liveEnds[group[b]];
+          if (eA.si === eB.si) continue;
+          const dot = eA.tx * eB.tx + eA.ty * eB.ty;
+          if (dot < bestDot) {
+            bestDot = dot;
+            bestPair = [group[a], group[b]];
+          }
+        }
+      }
+
+      if (!bestPair) continue;
+      const eA = liveEnds[bestPair[0]];
+      const eB = liveEnds[bestPair[1]];
+      const sA = work[eA.si];
+      const sB = work[eB.si];
+      if (sA.removed || sB.removed) continue;
+
+      const ptsA = eA.atStart ? [...sA.pts].reverse() : [...sA.pts];
+      const freeStartA = eA.atStart ? sA.freeEnd : sA.freeStart;
+      const ptsB = eB.atStart ? [...sB.pts] : [...sB.pts].reverse();
+      const freeEndB = eB.atStart ? sB.freeEnd : sB.freeStart;
+
+      // Drop duplicate point at junction seam
+      const seam = ptsA[ptsA.length - 1];
+      const firstB = ptsB[0];
+      const tailB = Math.hypot(seam.x - firstB.x, seam.y - firstB.y) < 3.5 ? ptsB.slice(1) : ptsB;
+      sA.pts = ptsA.concat(tailB);
+      sA.freeStart = freeStartA;
+      sA.freeEnd = freeEndB;
+      sA.length = buildArcLengthPoints(sA.pts, false).length;
+      sB.removed = true;
+
+      mergedPairs++;
+      didMerge = true;
+      break;
+    }
+
+    if (!didMerge) break;
+  }
+
+  // Finalize: rebuild arc lengths & check if a junction end still touches another live stroke
+  const surviving = work.filter((ws) => !ws.removed);
+  const result: CenterlineStroke[] = surviving.map((ws) => {
+    if (ws.isDot || ws.pts.length < 2) {
+      return {
+        points: ws.pts.length > 0 ? [{ x: ws.pts[0].x, y: ws.pts[0].y, s: 0 }] : [],
+        closed: false,
+        freeStart: true,
+        freeEnd: true,
+        length: 0,
+        isDot: true,
+        dotScale: ws.dotScale,
+      };
+    }
+    const rebuilt = buildArcLengthPoints(ws.pts, ws.closed);
+    return {
+      points: rebuilt.points,
+      closed: ws.closed,
+      freeStart: ws.closed ? false : ws.freeStart,
+      freeEnd: ws.closed ? false : ws.freeEnd,
+      length: rebuilt.length,
+      isDot: false,
+      dotScale: ws.dotScale,
+    };
+  });
+
+  // If a merged stroke's endpoint was only ever connected to the merged sibling (now 0 other strokes nearby),
+  // wait: keep it as a junction if it touches any other stroke body within 5.5 px (e.g. arch meeting stem)
+  for (let i = 0; i < result.length; i++) {
+    const st = result[i];
+    if (st.closed || st.isDot || st.points.length < 2) continue;
+    const checkEnd = (isStart: boolean, flag: boolean): boolean => {
+      if (flag) return true;
+      const p = isStart ? st.points[0] : st.points[st.points.length - 1];
+      for (let j = 0; j < result.length; j++) {
+        if (j === i) continue;
+        const other = result[j];
+        for (let k = 0; k < other.points.length; k++) {
+          if (Math.hypot(p.x - other.points[k].x, p.y - other.points[k].y) <= 6.0) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    st.freeStart = checkEnd(true, st.freeStart);
+    st.freeEnd = checkEnd(false, st.freeEnd);
+  }
+
+  return { strokes: result, collapsedBridges, mergedPairs };
 }
 
 /**
@@ -1470,24 +1820,339 @@ export function deserializeCenterline(
   };
 }
 
-export function getGlyphCenterline(
+export function getRawGlyphCenterline(
   glyph: GlyphEntry,
   img: HTMLImageElement | undefined,
   precomputed?: Map<string, PrecomputedGlyphCenterline>
 ): ExtractedCenterline | null {
-  let base = extractedCache.get(glyph.id);
-  if (!base) {
+  let raw = rawExtractedCache.get(glyph.id);
+  if (!raw) {
     const pre = precomputed?.get(glyph.id);
     if (pre) {
-      base = deserializeCenterline(glyph.id, pre);
-      extractedCache.set(glyph.id, base);
+      raw = deserializeCenterline(glyph.id, pre);
+      rawExtractedCache.set(glyph.id, raw);
     } else if (img && img.complete && img.naturalWidth > 0) {
       const mask = getNormalizedMask(glyph, img);
-      base = extractCenterlineFromMask(glyph.id, mask.alpha, mask.dt, mask.width, mask.height);
-      extractedCache.set(glyph.id, base);
+      raw = extractCenterlineFromMask(glyph.id, mask.alpha, mask.dt, mask.width, mask.height);
+      rawExtractedCache.set(glyph.id, raw);
     }
   }
-  return base ?? null;
+  return raw ?? null;
+}
+
+/** Fast deterministic FNV-1a hash of a GlyphStrokeEdit for cache invalidation. */
+export function hashStrokeEdit(edit: GlyphStrokeEdit | undefined): string {
+  if (!edit || edit.strokes.length === 0) return '';
+  const str = JSON.stringify(edit);
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/** Materializes an immutable snapshot of healed+oriented strokes into editable overlay data. */
+export function materializeEditableStrokes(
+  extracted: ExtractedCenterline,
+  reversedIndices?: number[]
+): EditableStroke[] {
+  const oriented = applyStrokeDirections(extracted, reversedIndices);
+  return oriented.strokes.map((s, idx) => {
+    const rawPts = s.points;
+    const isClosedDup =
+      s.closed &&
+      rawPts.length > 3 &&
+      Math.hypot(
+        rawPts[0].x - rawPts[rawPts.length - 1].x,
+        rawPts[0].y - rawPts[rawPts.length - 1].y
+      ) < 1.5;
+    const count = isClosedDup ? rawPts.length - 1 : rawPts.length;
+    const pts: number[] = [];
+    for (let i = 0; i < count; i++) {
+      pts.push(round1(rawPts[i].x), round1(rawPts[i].y));
+    }
+    const entry: EditableStroke = {
+      id: `s${idx}`,
+      pts,
+      closed: s.closed,
+      freeStart: s.closed ? false : s.freeStart,
+      freeEnd: s.closed ? false : s.freeEnd,
+    };
+    if (s.isDot) entry.isDot = true;
+    if (Math.abs(s.dotScale - 1.0) > 0.01) entry.dotScale = round1(s.dotScale);
+    if (s.reversed) entry.reversed = true;
+    return entry;
+  });
+}
+
+/** Converts an EditableStroke back into a live CenterlineStroke (with orientation locked). */
+export function editableStrokeToCenterline(s: EditableStroke): CenterlineStroke {
+  const pts: Pt[] = [];
+  for (let i = 0; i < s.pts.length; i += 2) {
+    pts.push({ x: s.pts[i], y: s.pts[i + 1] });
+  }
+  if (s.isDot || pts.length < 2) {
+    return {
+      points: pts.length > 0 ? [{ x: pts[0].x, y: pts[0].y, s: 0 }] : [],
+      closed: false,
+      freeStart: true,
+      freeEnd: true,
+      length: 0,
+      isDot: true,
+      dotScale: s.dotScale ?? 1.08,
+      reversed: false,
+      lockOrientation: true,
+      directionLabel: 'dot',
+    };
+  }
+  const rebuilt = buildArcLengthPoints(pts, s.closed);
+  return inferAndOrientStroke({
+    points: rebuilt.points,
+    closed: s.closed,
+    freeStart: s.closed ? false : s.freeStart,
+    freeEnd: s.closed ? false : s.freeEnd,
+    length: rebuilt.length,
+    isDot: false,
+    dotScale: s.dotScale ?? 1.0,
+    reversed: Boolean(s.reversed),
+    lockOrientation: true,
+  });
+}
+
+/** Builds a renderable ExtractedCenterline from a user stroke edit overlay (skipping deleted segments). */
+export function buildExtractedFromStrokeEdit(
+  base: ExtractedCenterline,
+  edit: GlyphStrokeEdit
+): ExtractedCenterline {
+  const strokes: CenterlineStroke[] = [];
+  for (const s of edit.strokes) {
+    if (s.deleted) continue;
+    if (s.pts.length < 2) continue;
+    strokes.push(editableStrokeToCenterline(s));
+  }
+  return {
+    ...base,
+    strokes,
+  };
+}
+
+/** Reverses an EditableStroke's point order explicitly and swaps freeStart/freeEnd. */
+export function reverseEditableStroke(stroke: EditableStroke): EditableStroke {
+  if (stroke.isDot || stroke.pts.length < 4) return stroke;
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < stroke.pts.length; i += 2) {
+    pairs.push([stroke.pts[i], stroke.pts[i + 1]]);
+  }
+  pairs.reverse();
+  const nextPts: number[] = [];
+  for (const [x, y] of pairs) {
+    nextPts.push(x, y);
+  }
+  return {
+    ...stroke,
+    pts: nextPts,
+    freeStart: stroke.closed ? false : stroke.freeEnd,
+    freeEnd: stroke.closed ? false : stroke.freeStart,
+    reversed: !stroke.reversed,
+  };
+}
+
+/** Distance from point (px, py) to segment (x0, y0)-(x1, y1), plus clamped projection parameter t. */
+export function closestPointOnSegment(
+  px: number,
+  py: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): { x: number; y: number; t: number; dist: number } {
+  const vx = x1 - x0;
+  const vy = y1 - y0;
+  const vv = vx * vx + vy * vy;
+  const t = vv > 1e-6 ? clamp(((px - x0) * vx + (py - y0) * vy) / vv, 0, 1) : 0;
+  const cx = x0 + vx * t;
+  const cy = y0 + vy * t;
+  return { x: cx, y: cy, t, dist: Math.hypot(px - cx, py - cy) };
+}
+
+/**
+ * Splits an EditableStroke at segment index `segIdx` and fraction `t` in [0, 1].
+ * - Open stroke: produces 2 open segments sharing the split point.
+ * - Closed loop: opens the loop into 1 open segment starting & ending at the split point
+ *   so clicking a second point cleanly cuts out any arc to delete.
+ */
+export function splitEditableStrokeAt(
+  stroke: EditableStroke,
+  segIdx: number,
+  t: number,
+  makeId: (suffix: string) => string
+): { result: EditableStroke[]; mode: 'split' | 'opened' | 'noop' } {
+  if (stroke.isDot || stroke.pts.length < 4) {
+    return { result: [stroke], mode: 'noop' };
+  }
+  const pairs: Pt[] = [];
+  for (let i = 0; i < stroke.pts.length; i += 2) {
+    pairs.push({ x: stroke.pts[i], y: stroke.pts[i + 1] });
+  }
+  const n = pairs.length;
+  const segCount = stroke.closed ? n : n - 1;
+  if (segCount <= 0) return { result: [stroke], mode: 'noop' };
+
+  const safeSeg = clamp(segIdx, 0, segCount - 1);
+  const pA = pairs[safeSeg];
+  const pB = pairs[(safeSeg + 1) % n];
+  const cut: Pt = {
+    x: round1(pA.x + (pB.x - pA.x) * t),
+    y: round1(pA.y + (pB.y - pA.y) * t),
+  };
+
+  if (stroke.closed) {
+    // Open the closed loop at `cut` so the next split cleanly isolates an arc
+    const ordered: Pt[] = [cut];
+    for (let k = 1; k <= n; k++) {
+      const idx = (safeSeg + k) % n;
+      const pt = pairs[idx];
+      if (Math.hypot(pt.x - ordered[ordered.length - 1].x, pt.y - ordered[ordered.length - 1].y) > 0.3) {
+        ordered.push(pt);
+      }
+    }
+    if (Math.hypot(cut.x - ordered[ordered.length - 1].x, cut.y - ordered[ordered.length - 1].y) > 0.3) {
+      ordered.push(cut);
+    }
+    const flat: number[] = [];
+    for (const p of ordered) flat.push(round1(p.x), round1(p.y));
+    return {
+      result: [
+        {
+          ...stroke,
+          pts: flat,
+          closed: false,
+          freeStart: true,
+          freeEnd: true,
+        },
+      ],
+      mode: 'opened',
+    };
+  }
+
+  // Open stroke -> split into partA and partB
+  const partAPts: Pt[] = pairs.slice(0, safeSeg + 1);
+  if (Math.hypot(cut.x - partAPts[partAPts.length - 1].x, cut.y - partAPts[partAPts.length - 1].y) > 0.2) {
+    partAPts.push(cut);
+  }
+  const partBPts: Pt[] = [cut];
+  for (let i = safeSeg + 1; i < n; i++) {
+    if (Math.hypot(pairs[i].x - partBPts[partBPts.length - 1].x, pairs[i].y - partBPts[partBPts.length - 1].y) > 0.2) {
+      partBPts.push(pairs[i]);
+    }
+  }
+
+  if (partAPts.length < 2 || partBPts.length < 2) {
+    return { result: [stroke], mode: 'noop' };
+  }
+
+  const flatten = (arr: Pt[]) => {
+    const out: number[] = [];
+    for (const p of arr) out.push(round1(p.x), round1(p.y));
+    return out;
+  };
+
+  const partA: EditableStroke = {
+    id: makeId(`${stroke.id}_a`),
+    pts: flatten(partAPts),
+    closed: false,
+    freeStart: stroke.freeStart,
+    freeEnd: true,
+    dotScale: stroke.dotScale,
+    reversed: stroke.reversed,
+  };
+  const partB: EditableStroke = {
+    id: makeId(`${stroke.id}_b`),
+    pts: flatten(partBPts),
+    closed: false,
+    freeStart: true,
+    freeEnd: stroke.freeEnd,
+    dotScale: stroke.dotScale,
+    reversed: stroke.reversed,
+  };
+
+  return { result: [partA, partB], mode: 'split' };
+}
+
+/**
+ * Re-evaluates freeStart / freeEnd junction flags on non-deleted open strokes
+ * based on proximity to any other non-deleted stroke segment.
+ */
+export function refreshEndpointJunctionFlags(
+  strokes: EditableStroke[],
+  junctionDistPx = 4.2
+): EditableStroke[] {
+  const activePairs = strokes.map((s) => {
+    const pts: Pt[] = [];
+    for (let i = 0; i < s.pts.length; i += 2) pts.push({ x: s.pts[i], y: s.pts[i + 1] });
+    return { deleted: Boolean(s.deleted), closed: s.closed, isDot: Boolean(s.isDot), pts };
+  });
+
+  const touchesOther = (selfIdx: number, px: number, py: number): boolean => {
+    for (let j = 0; j < activePairs.length; j++) {
+      if (j === selfIdx) continue;
+      const o = activePairs[j];
+      if (o.deleted || o.pts.length === 0) continue;
+      if (o.isDot || o.pts.length === 1) {
+        if (Math.hypot(px - o.pts[0].x, py - o.pts[0].y) <= junctionDistPx) return true;
+        continue;
+      }
+      const segCount = o.closed ? o.pts.length : o.pts.length - 1;
+      for (let k = 0; k < segCount; k++) {
+        const a = o.pts[k];
+        const b = o.pts[(k + 1) % o.pts.length];
+        if (closestPointOnSegment(px, py, a.x, a.y, b.x, b.y).dist <= junctionDistPx) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  return strokes.map((s, idx) => {
+    if (s.deleted || s.closed || s.isDot || s.pts.length < 4) return s;
+    const pStartX = s.pts[0];
+    const pStartY = s.pts[1];
+    const pEndX = s.pts[s.pts.length - 2];
+    const pEndY = s.pts[s.pts.length - 1];
+    const nextFreeStart = !touchesOther(idx, pStartX, pStartY);
+    const nextFreeEnd = !touchesOther(idx, pEndX, pEndY);
+    if (nextFreeStart === s.freeStart && nextFreeEnd === s.freeEnd) return s;
+    return { ...s, freeStart: nextFreeStart, freeEnd: nextFreeEnd };
+  });
+}
+
+export function getGlyphCenterline(
+  glyph: GlyphEntry,
+  img: HTMLImageElement | undefined,
+  precomputed?: Map<string, PrecomputedGlyphCenterline>,
+  strokeEdits?: StrokeEditsMap
+): ExtractedCenterline | null {
+  let healed = extractedCache.get(glyph.id);
+  if (!healed) {
+    const raw = getRawGlyphCenterline(glyph, img, precomputed);
+    if (raw) {
+      const { strokes, collapsedBridges } = healCenterlineJunctions(raw.strokes);
+      healed = applyStrokeDirections({
+        ...raw,
+        strokes,
+        prunedSpurs: raw.prunedSpurs + collapsedBridges,
+      });
+      extractedCache.set(glyph.id, healed);
+    }
+  }
+  if (!healed) return null;
+  const edit = strokeEdits?.[glyph.id];
+  if (edit && edit.strokes.length > 0) {
+    return buildExtractedFromStrokeEdit(healed, edit);
+  }
+  return healed;
 }
 
 export function buildCenterlineManifestMap(manifest: CenterlineManifest): Map<string, PrecomputedGlyphCenterline> {
@@ -1501,36 +2166,47 @@ export function buildCenterlineManifestMap(manifest: CenterlineManifest): Map<st
 /**
  * Evaluates deterministic rule-based pen width and ink darkness along a stroke:
  * - Downstrokes slightly heavier & darker; upstrokes slightly lighter.
- * - Small ink pool at open stroke starts (pen touch-down).
- * - Small ink pool at sharp turns (pen deceleration at corners/reversals).
- * - Smooth, clearly visible taper on open stroke exits (freeEnd only; never joins or dots).
+ * - Small ink pool at open stroke starts (pen touch-down) and sharp turns.
+ * - Taper ONLY on free stroke ends (never joins, closed loops, dots, or very short strokes).
+ * - More taper on exits (freeEnd) than starts (freeStart).
+ * - 0% taperStrength guarantees strictly zero taper.
+ * - Tapered tip width never drops below 40% of base stroke width.
  * NO random noise is applied.
  */
 function evaluateStrokeRules(
   stroke: CenterlineStroke,
   baseRadius: number,
   pressureStrength: number,
-  taperEnabled = DEFAULT_TAPER_ENABLED
+  taperStrength = DEFAULT_TAPER_STRENGTH,
+  taperLengthPct = DEFAULT_TAPER_LENGTH_PCT,
+  legacyJointMode = false
 ): { radii: Float32Array; darkness: Float32Array } {
   const pts = stroke.points;
   const n = pts.length;
   const radii = new Float32Array(n);
   const darkness = new Float32Array(n);
-  const P = clamp(pressureStrength, 0, 1);
+  const P = clamp(pressureStrength, 0, 3);
+  const T = clamp(taperStrength, 0, 1);
+  const lenPct = clamp(taperLengthPct, 0.03, 0.4);
 
   if (n === 0) return { radii, darkness };
 
-  const applyTaper =
-    taperEnabled && !stroke.closed && !stroke.isDot && stroke.freeEnd && stroke.length >= 10;
+  const canTaper =
+    T > 0.001 && !stroke.closed && !stroke.isDot && stroke.length >= MIN_TAPER_STROKE_LEN_PX;
+  const applyExitTaper = canTaper && stroke.freeEnd;
+  const applyStartTaper = canTaper && stroke.freeStart;
 
-  if (P <= 0.001 && !applyTaper) {
+  if (P <= 0.001 && !applyExitTaper && !applyStartTaper) {
     radii.fill(baseRadius);
     darkness.fill(1.0);
     return { radii, darkness };
   }
 
   const closed = stroke.closed;
-  const count = closed && n > 2 && Math.hypot(pts[0].x - pts[n - 1].x, pts[0].y - pts[n - 1].y) < 1.5 ? n - 1 : n;
+  const count =
+    closed && n > 2 && Math.hypot(pts[0].x - pts[n - 1].x, pts[0].y - pts[n - 1].y) < 1.5
+      ? n - 1
+      : n;
   const avgStep = stroke.length / Math.max(1, count - 1);
   const tanSpan = Math.max(1, Math.round(3.5 / Math.max(0.8, avgStep)));
   const turnSpan = Math.max(2, Math.round(4.8 / Math.max(0.8, avgStep)));
@@ -1563,20 +2239,35 @@ function evaluateStrokeRules(
   }
 
   const startPoolLen = Math.min(8.5, Math.max(3.5, stroke.length * 0.24));
-  // Exit taper length scales naturally with stroke length (longer exits taper smoothly; short legs stay legible)
-  const taperLen =
-    stroke.length >= 24
-      ? Math.min(24.0, Math.max(10.0, stroke.length * 0.36))
-      : stroke.length * 0.38;
-  // Taper remains clearly visible even at moderate pressure strengths (0.50 -> 0.75 strength)
-  const taperAmt = 0.5 + 0.5 * P;
-  const tipWidthRatio = Math.max(0.16, 1 - 0.90 * taperAmt);
-  const tipDarkRatio = clamp(1 - 0.32 * taperAmt, 0.66, 0.90);
+
+  // Smooth calm zone near junction endpoints so pressure & width never spike or pinch where strokes meet
+  const junctionCalmLen = Math.min(16, Math.max(8, stroke.length * 0.28));
+
+  // Taper lengths are a % of stroke length, capped in normalized source pixels
+  const exitTaperLen = Math.min(MAX_TAPER_LENGTH_PX, stroke.length * lenPct);
+  const startTaperLen = exitTaperLen * 0.6;
+
+  // Hard floor: tip width NEVER drops below 40% of base stroke width
+  const exitTipWidthRatio = Math.max(MIN_TAPER_TIP_RATIO, 1 - 0.6 * T);
+  const startTipWidthRatio = Math.max(MIN_TAPER_TIP_RATIO, 1 - 0.24 * T); // ~40% of exit taper
+  const exitTipDarkRatio = clamp(1 - 0.28 * T, 0.7, 1.0);
+  const startTipDarkRatio = clamp(1 - 0.12 * T, 0.86, 1.0);
 
   for (let i = 0; i < n; i++) {
     const s = pts[i].s;
     let widthMult = 1.0;
     let darkMult = 1.0;
+
+    // 0. Junction calm factor (1.0 away from junctions, eases smoothly to 0.0 at junction ends)
+    let junctionCalm = 1.0;
+    if (!legacyJointMode && !closed) {
+      if (!stroke.freeStart && s < junctionCalmLen) {
+        junctionCalm = Math.min(junctionCalm, smoothstep(0, junctionCalmLen, s));
+      }
+      if (!stroke.freeEnd && stroke.length - s < junctionCalmLen) {
+        junctionCalm = Math.min(junctionCalm, smoothstep(0, junctionCalmLen, stroke.length - s));
+      }
+    }
 
     if (P > 0.001) {
       // 1. Downstroke / upstroke rule (+y is downward on canvas)
@@ -1587,47 +2278,140 @@ function evaluateStrokeRules(
       const tLen = Math.hypot(tx, ty) || 1;
       const downFactor = ty / tLen; // +1 straight down, -1 straight up
 
-      widthMult = 1 + P * (downFactor > 0 ? downFactor * 0.24 : downFactor * 0.14);
-      darkMult = 1 + P * (downFactor > 0 ? downFactor * 0.20 : downFactor * -0.10);
+      const pressureDeltaW = P * (downFactor > 0 ? downFactor * 0.24 : downFactor * 0.14);
+      const pressureDeltaD = P * (downFactor > 0 ? downFactor * 0.2 : downFactor * -0.1);
+      widthMult = 1 + pressureDeltaW * junctionCalm;
+      darkMult = 1 + pressureDeltaD * junctionCalm;
 
-      // 2. Small pool at open stroke start (touch-down)
+      // Pool strength scales linearly up to 100% and eases smoothly above 100% so pools stay organic
+      const poolP = P <= 1 ? P : 1 + (P - 1) * 0.55;
+
+      // 2. Small pool at open stroke start (touch-down) — never at junctions
       if (!closed && stroke.freeStart && s <= startPoolLen) {
         const startFactor = Math.exp(-s / (startPoolLen * 0.48));
-        widthMult += P * 0.16 * startFactor;
-        darkMult += P * 0.26 * startFactor;
+        widthMult += poolP * 0.16 * startFactor;
+        darkMult += poolP * 0.26 * startFactor;
       }
 
-      // 3. Small pool at sharp turns / reversals
-      const tp = turnPool[i];
+      // 3. Small pool at sharp turns / reversals (calmed to 0 at junctions)
+      const tp = turnPool[i] * junctionCalm;
       if (tp > 0.01) {
-        widthMult += P * 0.16 * tp;
-        darkMult += P * 0.28 * tp;
+        widthMult += poolP * 0.16 * tp;
+        darkMult += poolP * 0.28 * tp;
       }
     }
 
-    // 4. Exit taper on open stroke ends ONLY (never closed loops, joins, or dots).
-    // Blends width directly toward the fine tip ratio so downstroke weight cannot cancel it out.
-    if (applyTaper) {
+    // 4a. Subtle taper on free stroke start (less than exit; never at junctions)
+    let taperedHere = false;
+    if (applyStartTaper && startTaperLen > 0.5 && s < startTaperLen) {
+      const startT = clamp(1 - s / startTaperLen, 0, 1);
+      const curve = startT * startT * (2 - startT);
+      widthMult = widthMult * (1 - curve) + startTipWidthRatio * curve;
+      darkMult = darkMult * (1 - curve * 0.75) + startTipDarkRatio * (curve * 0.75);
+      taperedHere = true;
+    }
+
+    // 4b. Stronger taper on free stroke exit (never at junctions)
+    if (applyExitTaper && exitTaperLen > 0.5) {
       const rem = stroke.length - s;
-      if (rem < taperLen) {
-        const endT = clamp(1 - rem / Math.max(0.1, taperLen), 0, 1);
-        const taperCurve = endT * endT * (2 - endT);
-        widthMult = widthMult * (1 - taperCurve) + tipWidthRatio * taperCurve;
-        darkMult = darkMult * (1 - taperCurve * 0.85) + tipDarkRatio * (taperCurve * 0.85);
+      if (rem < exitTaperLen) {
+        const endT = clamp(1 - rem / exitTaperLen, 0, 1);
+        const curve = endT * endT * (2 - endT);
+        widthMult = widthMult * (1 - curve) + exitTipWidthRatio * curve;
+        darkMult = darkMult * (1 - curve * 0.85) + exitTipDarkRatio * (curve * 0.85);
+        taperedHere = true;
       }
     }
 
-    radii[i] = Math.max(0.45, baseRadius * widthMult);
-    darkness[i] = clamp(darkMult, 0.46, 1.38);
+    const minAllowedRadius = taperedHere
+      ? baseRadius * MIN_TAPER_TIP_RATIO
+      : Math.max(0.45, baseRadius * 0.42);
+    radii[i] = Math.max(minAllowedRadius, baseRadius * widthMult);
+    darkness[i] = clamp(darkMult, 0.38, 1.72);
   }
 
   return { radii, darkness };
 }
 
 /**
- * Rasterizes extracted centerline strokes using corner-preserving kink smoothing
- * and deterministic rule-based pen pressure (downstroke, start pool, turn pool,
- * open-end exit taper) — zero random noise.
+ * Extends junction endpoints slightly into the parent stroke along the incoming
+ * tangent so rounded T-joints and arches overlap solidly without notches.
+ */
+function buildJunctionExtendedStroke(
+  pts: CenterlinePoint[],
+  radii: Float32Array,
+  darkness: Float32Array,
+  freeStart: boolean,
+  freeEnd: boolean,
+  closed: boolean,
+  baseRadius: number
+): { pts: Pt[]; radii: Float32Array; darkness: Float32Array } {
+  const n = pts.length;
+  if (closed || n < 2 || (freeStart && freeEnd)) {
+    return { pts, radii, darkness };
+  }
+
+  const extLen = Math.min(3.8, Math.max(1.8, baseRadius * 0.65));
+  const outPts: Pt[] = [];
+  const outR: number[] = [];
+  const outD: number[] = [];
+
+  // Helper: tangent pointing OUTWARD past endpoint using a stable ~6 px chord
+  const outwardTangent = (fromStart: boolean): { dx: number; dy: number } => {
+    const p0 = fromStart ? pts[0] : pts[n - 1];
+    let pick = fromStart ? pts[1] : pts[n - 2];
+    let accum = 0;
+    if (fromStart) {
+      for (let k = 1; k < n; k++) {
+        accum += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+        pick = pts[k];
+        if (accum >= 6.0) break;
+      }
+    } else {
+      for (let k = n - 2; k >= 0; k--) {
+        accum += Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y);
+        pick = pts[k];
+        if (accum >= 6.0) break;
+      }
+    }
+    const dx = p0.x - pick.x;
+    const dy = p0.y - pick.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return { dx: dx / len, dy: dy / len };
+  };
+
+  if (!freeStart) {
+    const t = outwardTangent(true);
+    outPts.push({ x: pts[0].x + t.dx * extLen, y: pts[0].y + t.dy * extLen });
+    outR.push(baseRadius);
+    outD.push(1.0);
+  }
+
+  for (let i = 0; i < n; i++) {
+    outPts.push(pts[i]);
+    outR.push(radii[i]);
+    outD.push(darkness[i]);
+  }
+
+  if (!freeEnd) {
+    const t = outwardTangent(false);
+    const last = pts[n - 1];
+    outPts.push({ x: last.x + t.dx * extLen, y: last.y + t.dy * extLen });
+    outR.push(baseRadius);
+    outD.push(1.0);
+  }
+
+  return {
+    pts: outPts,
+    radii: Float32Array.from(outR),
+    darkness: Float32Array.from(outD),
+  };
+}
+
+/**
+ * Rasterizes extracted centerline strokes into ONE unified alpha mask before
+ * applying ink color (zero overlap darkening, zero junction seams).
+ * Pass legacyJointMode=true strictly for the Before vs After diagnostic comparison.
  */
 export function rasterizeCenterlineWithRules(
   extracted: ExtractedCenterline,
@@ -1635,29 +2419,39 @@ export function rasterizeCenterlineWithRules(
   smoothing: number,
   pressureStrength: number,
   reversedIndices?: number[],
-  taperEnabled = DEFAULT_TAPER_ENABLED
+  taperStrength = DEFAULT_TAPER_STRENGTH,
+  taperLengthPct = DEFAULT_TAPER_LENGTH_PCT,
+  legacyJointMode = false
 ): RasterizedCenterline {
   const { width: w, height: h } = extracted;
   const oriented = applyStrokeDirections(extracted, reversedIndices);
-  const minSd = new Float32Array(w * h);
-  const darkMap = new Float32Array(w * h);
+  const pixelCount = w * h;
+  const minSd = new Float32Array(pixelCount);
+  const darkMap = new Float32Array(pixelCount);
   minSd.fill(1e6);
   darkMap.fill(1.0);
 
+  // Per-stroke union accumulation so overlapping strokes blend smoothly with ZERO additive darkening
+  const darkSum = legacyJointMode ? null : new Float32Array(pixelCount);
+  const weightSum = legacyJointMode ? null : new Float32Array(pixelCount);
+  const strokeBestSd = legacyJointMode ? null : new Float32Array(pixelCount);
+  const strokeBestDark = legacyJointMode ? null : new Float32Array(pixelCount);
+
   const baseRadius = Math.max(0.75, targetWidthPx * 0.5);
-  const P = clamp(pressureStrength, 0, 1);
+  const P = clamp(pressureStrength, 0, 3);
 
   for (let si = 0; si < oriented.strokes.length; si++) {
     const rawStroke = oriented.strokes[si];
     const stroke = smoothPixelKinks(rawStroke, smoothing);
-    const pts = stroke.points;
-    if (pts.length === 0) continue;
+    const basePts = stroke.points;
+    if (basePts.length === 0) continue;
 
-    if (stroke.isDot || pts.length === 1) {
-      const cx = pts[0].x;
-      const cy = pts[0].y;
-      const r = Math.max(1.0, baseRadius * (stroke.dotScale || 1.1) * (1 + P * 0.08));
-      const dotDark = 1 + P * 0.14;
+    if (stroke.isDot || basePts.length === 1) {
+      const cx = basePts[0].x;
+      const cy = basePts[0].y;
+      const dotP = P <= 1 ? P : 1 + (P - 1) * 0.45;
+      const r = Math.max(1.0, baseRadius * (stroke.dotScale || 1.1) * (1 + dotP * 0.08));
+      const dotDark = 1 + dotP * 0.14;
       const pad = r + 2.0;
       const bx0 = Math.max(0, Math.floor(cx - pad));
       const bx1 = Math.min(w - 1, Math.ceil(cx + pad));
@@ -1671,14 +2465,71 @@ export function rasterizeCenterlineWithRules(
           const idx = row + px;
           if (sd < minSd[idx]) {
             minSd[idx] = sd;
-            darkMap[idx] = dotDark;
+            if (legacyJointMode) darkMap[idx] = dotDark;
+          }
+          if (!legacyJointMode && sd < 1.2 && darkSum && weightSum) {
+            const wt = Math.max(0.05, 1 - Math.max(0, sd + 1.0) / 2.2);
+            darkSum[idx] += dotDark * wt;
+            weightSum[idx] += wt;
           }
         }
       }
       continue;
     }
 
-    const { radii, darkness } = evaluateStrokeRules(stroke, baseRadius, P, taperEnabled);
+    const rules = evaluateStrokeRules(
+      stroke,
+      baseRadius,
+      P,
+      taperStrength,
+      taperLengthPct,
+      legacyJointMode
+    );
+
+    const geom = legacyJointMode
+      ? { pts: basePts, radii: rules.radii, darkness: rules.darkness }
+      : buildJunctionExtendedStroke(
+          basePts,
+          rules.radii,
+          rules.darkness,
+          stroke.freeStart,
+          stroke.freeEnd,
+          stroke.closed,
+          baseRadius
+        );
+
+    const pts = geom.pts;
+    const radii = geom.radii;
+    const darkness = geom.darkness;
+
+    let minBx = w;
+    let maxBx = -1;
+    let minBy = h;
+    let maxBy = -1;
+
+    if (!legacyJointMode && strokeBestSd && strokeBestDark) {
+      for (let i = 0; i < pts.length; i++) {
+        const pad = radii[i] + 2.0;
+        const x0 = Math.floor(pts[i].x - pad);
+        const x1 = Math.ceil(pts[i].x + pad);
+        const y0 = Math.floor(pts[i].y - pad);
+        const y1 = Math.ceil(pts[i].y + pad);
+        if (x0 < minBx) minBx = x0;
+        if (x1 > maxBx) maxBx = x1;
+        if (y0 < minBy) minBy = y0;
+        if (y1 > maxBy) maxBy = y1;
+      }
+      minBx = Math.max(0, minBx);
+      maxBx = Math.min(w - 1, maxBx);
+      minBy = Math.max(0, minBy);
+      maxBy = Math.min(h - 1, maxBy);
+      for (let py = minBy; py <= maxBy; py++) {
+        const row = py * w;
+        for (let px = minBx; px <= maxBx; px++) {
+          strokeBestSd[row + px] = 1e6;
+        }
+      }
+    }
 
     for (let i = 0; i < pts.length - 1; i++) {
       const x0 = pts[i].x;
@@ -1712,26 +2563,53 @@ export function rasterizeCenterlineWithRules(
           const sd = dist - (r0 + (r1 - r0) * t);
           const idx = row + px;
           const segDark = d0 + (d1 - d0) * t;
-          if (sd < minSd[idx]) {
-            minSd[idx] = sd;
-            darkMap[idx] = segDark;
-          } else if (sd < 0.25 && minSd[idx] < 0.25 && segDark > darkMap[idx]) {
-            // Subtle additive ink buildup where strokes overlap at junctions/crossings
-            darkMap[idx] = Math.min(1.38, darkMap[idx] + (segDark - darkMap[idx]) * 0.45);
+          if (legacyJointMode) {
+            if (sd < minSd[idx]) {
+              minSd[idx] = sd;
+              darkMap[idx] = segDark;
+            } else if (sd < 0.25 && minSd[idx] < 0.25 && segDark > darkMap[idx]) {
+              darkMap[idx] = Math.min(1.38, darkMap[idx] + (segDark - darkMap[idx]) * 0.45);
+            }
+          } else {
+            if (sd < minSd[idx]) minSd[idx] = sd;
+            if (strokeBestSd && strokeBestDark && sd < strokeBestSd[idx]) {
+              strokeBestSd[idx] = sd;
+              strokeBestDark[idx] = segDark;
+            }
           }
+        }
+      }
+    }
+
+    if (!legacyJointMode && darkSum && weightSum && strokeBestSd && strokeBestDark) {
+      for (let py = minBy; py <= maxBy; py++) {
+        const row = py * w;
+        for (let px = minBx; px <= maxBx; px++) {
+          const idx = row + px;
+          const sSd = strokeBestSd[idx];
+          if (sSd >= 1.2) continue;
+          const wt = Math.max(0.05, 1 - Math.max(0, sSd + 1.0) / 2.2);
+          darkSum[idx] += strokeBestDark[idx] * wt;
+          weightSum[idx] += wt;
         }
       }
     }
   }
 
-  const alpha = new Float32Array(w * h);
+  // Build ONE unified alpha mask first, and assign seamless non-additive ink darkness
+  const alpha = new Float32Array(pixelCount);
   const aaWidth = 1.15;
-  for (let i = 0; i < minSd.length; i++) {
+  for (let i = 0; i < pixelCount; i++) {
     const sd = minSd[i];
-    if (sd > aaWidth * 0.5) continue;
-    const t = 0.5 - sd / aaWidth;
-    if (t <= 0) continue;
-    alpha[i] = t >= 1 ? 1 : t * t * (3 - 2 * t);
+    if (sd <= aaWidth * 0.5) {
+      const t = 0.5 - sd / aaWidth;
+      if (t > 0) {
+        alpha[i] = t >= 1 ? 1 : t * t * (3 - 2 * t);
+      }
+    }
+    if (!legacyJointMode && darkSum && weightSum && weightSum[i] > 0) {
+      darkMap[i] = darkSum[i] / weightSum[i];
+    }
   }
   return { alpha, darkness: darkMap };
 }
@@ -1743,7 +2621,8 @@ export function rasterizeCenterlineAlpha(
   smoothing = DEFAULT_CENTERLINE_SMOOTHING,
   pressureStrength = DEFAULT_CENTERLINE_PRESSURE,
   reversedIndices?: number[],
-  taperEnabled = DEFAULT_TAPER_ENABLED
+  taperStrength = DEFAULT_TAPER_STRENGTH,
+  taperLengthPct = DEFAULT_TAPER_LENGTH_PCT
 ): Float32Array {
   return rasterizeCenterlineWithRules(
     extracted,
@@ -1751,7 +2630,8 @@ export function rasterizeCenterlineAlpha(
     smoothing,
     pressureStrength,
     reversedIndices,
-    taperEnabled
+    taperStrength,
+    taperLengthPct
   ).alpha;
 }
 
@@ -1886,17 +2766,23 @@ export function getGlyphInkProfile(
   precomputed?: Map<string, PrecomputedGlyphCenterline>,
   useOriginal = false,
   reversedStrokes?: ReversedStrokesMap,
-  taperEnabled = DEFAULT_TAPER_ENABLED
+  taperStrength = DEFAULT_TAPER_STRENGTH,
+  taperLengthPct = DEFAULT_TAPER_LENGTH_PCT,
+  strokeEdits?: StrokeEditsMap
 ): GlyphInkProfile {
   const wRounded = Math.round(clamp(targetWidthPx, 2.0, 16.0) * 10) / 10;
   const sPct = Math.round(clamp(smoothing, 0, 1) * 100);
-  const pPct = Math.round(clamp(pressureStrength, 0, 1) * 100);
-  const revArr = reversedStrokes?.[glyph.id];
+  const pPct = Math.round(clamp(pressureStrength, 0, 3) * 100);
+  const tsPct = Math.round(clamp(taperStrength, 0, 1) * 100);
+  const tlPct = Math.round(clamp(taperLengthPct, 0.03, 0.4) * 100);
+  const edit = strokeEdits?.[glyph.id];
+  const editHash = hashStrokeEdit(edit);
+  const revArr = editHash ? undefined : reversedStrokes?.[glyph.id];
   const revKey = revArr && revArr.length > 0 ? [...revArr].sort((a, b) => a - b).join(',') : '';
   const baseKey = Math.round(effectiveBaselineY * 2);
   const modeKey = useOriginal
     ? 'orig'
-    : `cl|${wRounded.toFixed(1)}|s${sPct}|p${pPct}|t${taperEnabled ? 1 : 0}|r${revKey}`;
+    : `cl|${wRounded.toFixed(1)}|s${sPct}|p${pPct}|ts${tsPct}|tl${tlPct}|r${revKey}|e${editHash}`;
   const key = `${glyph.id}|b${baseKey}|${modeKey}`;
   const cached = inkProfileCache.get(key);
   if (cached) return cached;
@@ -1912,7 +2798,7 @@ export function getGlyphInkProfile(
       sheetScaleFactor
     );
   } else {
-    const extracted = getGlyphCenterline(glyph, img, precomputed);
+    const extracted = getGlyphCenterline(glyph, img, precomputed, strokeEdits);
     if (!extracted) {
       const fallbackMax = Math.max(8, glyph.inkWidth * sheetScaleFactor);
       const left = new Float32Array(PROFILE_ROWS);
@@ -1936,7 +2822,8 @@ export function getGlyphInkProfile(
         sPct / 100,
         pPct / 100,
         revArr,
-        taperEnabled
+        tsPct / 100,
+        tlPct / 100
       );
       profile = buildInkProfileFromAlpha(
         alpha,
@@ -1956,9 +2843,48 @@ export function getGlyphInkProfile(
 }
 
 /**
+ * Extra minimum gap (in "o"-width units) for letter pairs that can visually
+ * merge into a single different letter when placed too close together.
+ */
+const ANTI_MERGE_PAIR_GAP_O_RATIO: Record<string, number> = {
+  // Primary confusable pairs
+  rn: 0.16, // can read as "m"
+  cl: 0.15, // can read as "d"
+  vv: 0.16, // can read as "w"
+  VV: 0.14,
+  // Secondary confusable pairs
+  nn: 0.08,
+  ri: 0.09,
+  rl: 0.09,
+  ci: 0.09,
+  cj: 0.09,
+  lo: 0.08,
+  ii: 0.07,
+  il: 0.07,
+  li: 0.07,
+  ll: 0.07,
+  uu: 0.08,
+  wv: 0.09,
+  vw: 0.09,
+  rm: 0.08,
+  nm: 0.08,
+  mn: 0.08,
+};
+
+export function getAntiMergeExtraGapNorm(
+  charA: string,
+  charB: string,
+  meanOWidthNorm: number
+): number {
+  const ratio = ANTI_MERGE_PAIR_GAP_O_RATIO[charA + charB] ?? 0;
+  return ratio * meanOWidthNorm;
+}
+
+/**
  * Computes the horizontal drawX step (in normalized sheet-1 px) from glyph A to
  * glyph B so the closest horizontal ink distance across shared Y rows equals
- * desiredGapNorm. Dilates rows by ±1 bin so diagonal neighbors cannot kiss, and
+ * desiredGapNorm. Dilates rows by ±1 bin so diagonal neighbors cannot kiss,
+ * enforces higher minimum gaps for confusable pairs (rn, cl, vv, etc.), and
  * limits tucking under t, f, and T crossbars.
  */
 export function computePairInkAdvanceNorm(
@@ -1967,7 +2893,8 @@ export function computePairInkAdvanceNorm(
   charB: string,
   profileB: GlyphInkProfile,
   desiredGapNorm: number,
-  meanOWidthNorm: number
+  meanOWidthNorm: number,
+  minGapNorm = 3.5
 ): number {
   let maxNeeded = -Infinity;
   let sharedRows = 0;
@@ -1996,7 +2923,14 @@ export function computePairInkAdvanceNorm(
     maxNeeded = profileA.maxInkX - profileB.minInkX;
   }
 
-  let delta = maxNeeded + desiredGapNorm;
+  const extraAntiMerge = getAntiMergeExtraGapNorm(charA, charB, meanOWidthNorm);
+  const effectiveMinGap = minGapNorm + extraAntiMerge;
+  const effectiveGap =
+    extraAntiMerge > 0
+      ? Math.max(effectiveMinGap, desiredGapNorm + extraAntiMerge * 0.65)
+      : Math.max(effectiveMinGap, desiredGapNorm);
+
+  let delta = maxNeeded + effectiveGap;
 
   // Limit tucking under t, f, and T crossbars on the right side
   if (charA === 'T' || charA === 't' || charA === 'f') {
@@ -2025,16 +2959,23 @@ export function getCenterlineGlyphCanvas(
   precomputed?: Map<string, PrecomputedGlyphCenterline>,
   useOriginal = false,
   reversedStrokes?: ReversedStrokesMap,
-  taperEnabled = DEFAULT_TAPER_ENABLED
+  taperStrength = DEFAULT_TAPER_STRENGTH,
+  taperLengthPct = DEFAULT_TAPER_LENGTH_PCT,
+  legacyJointMode = false,
+  strokeEdits?: StrokeEditsMap
 ): HTMLCanvasElement {
   const wRounded = Math.round(clamp(targetWidthPx, 2.0, 16.0) * 10) / 10;
   const sPct = Math.round(clamp(smoothing, 0, 1) * 100);
-  const pPct = Math.round(clamp(pressureStrength, 0, 1) * 100);
-  const revArr = reversedStrokes?.[glyph.id];
+  const pPct = Math.round(clamp(pressureStrength, 0, 3) * 100);
+  const tsPct = Math.round(clamp(taperStrength, 0, 1) * 100);
+  const tlPct = Math.round(clamp(taperLengthPct, 0.03, 0.4) * 100);
+  const edit = legacyJointMode ? undefined : strokeEdits?.[glyph.id];
+  const editHash = hashStrokeEdit(edit);
+  const revArr = editHash ? undefined : reversedStrokes?.[glyph.id];
   const revKey = revArr && revArr.length > 0 ? [...revArr].sort((a, b) => a - b).join(',') : '';
   const modeKey = useOriginal
     ? 'orig'
-    : `cl|${wRounded.toFixed(1)}|s${sPct}|p${pPct}|t${taperEnabled ? 1 : 0}|r${revKey}`;
+    : `cl|${wRounded.toFixed(1)}|s${sPct}|p${pPct}|ts${tsPct}|tl${tlPct}|r${revKey}|j${legacyJointMode ? '0' : '1'}|e${editHash}`;
   const key = `${glyph.id}|${modeKey}|${inkColor.toLowerCase()}`;
   const cached = renderedCanvasCache.get(key);
   if (cached) return cached;
@@ -2044,7 +2985,9 @@ export function getCenterlineGlyphCanvas(
     const mask = getNormalizedMask(glyph, img);
     canvas = renderAlphaWithRuleInk(mask.alpha, null, mask.width, mask.height, inkColor);
   } else {
-    const extracted = getGlyphCenterline(glyph, img, precomputed);
+    const extracted = legacyJointMode
+      ? getRawGlyphCenterline(glyph, img, precomputed)
+      : getGlyphCenterline(glyph, img, precomputed, strokeEdits);
     if (!extracted) {
       const empty = document.createElement('canvas');
       empty.width = glyph.width;
@@ -2057,7 +3000,9 @@ export function getCenterlineGlyphCanvas(
       sPct / 100,
       pPct / 100,
       revArr,
-      taperEnabled
+      tsPct / 100,
+      tlPct / 100,
+      legacyJointMode
     );
     canvas = renderAlphaWithRuleInk(alpha, darkness, extracted.width, extracted.height, inkColor);
   }

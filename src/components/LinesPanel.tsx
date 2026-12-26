@@ -362,8 +362,8 @@ export function LinesPanel({
                   id="line-pressure"
                   type="range"
                   min={0}
-                  max={1}
-                  step={0.02}
+                  max={3}
+                  step={0.05}
                   value={effectivePressure}
                   onChange={(e) =>
                     onUpdateLineOverride(activeIndex, {

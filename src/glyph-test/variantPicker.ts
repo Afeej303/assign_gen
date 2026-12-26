@@ -1,14 +1,18 @@
 import type {
+  EditableStroke,
   GlyphEntry,
   GlyphManifest,
   GlyphMetrics,
+  GlyphStrokeEdit,
   MetricsOverrides,
   PlacedGlyphItem,
+  StrokeEditsMap,
 } from './types';
 
 export const GLYPH_OVERRIDES_STORAGE_KEY = 'glyph_test_metrics_overrides_v1';
 export const GLYPH_FALLBACKS_STORAGE_KEY = 'glyph_fallback_originals_v1';
 export const GLYPH_REVERSED_STROKES_STORAGE_KEY = 'glyph_reversed_strokes_v1';
+export const GLYPH_STROKE_EDITS_STORAGE_KEY = 'glyph_stroke_edits_v1';
 export const DEFAULT_GLYPH_SPACE_PX = 44;
 
 export function loadGlyphOverridesFromStorage(): MetricsOverrides {
@@ -70,6 +74,72 @@ export function loadReversedStrokesFromStorage(): Record<string, number[]> {
 export function saveReversedStrokesToStorage(map: Record<string, number[]>): void {
   try {
     localStorage.setItem(GLYPH_REVERSED_STROKES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function sanitizeStrokeEdits(raw: unknown): StrokeEditsMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: StrokeEditsMap = {};
+  for (const [glyphId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const rawStrokes = (value as { strokes?: unknown }).strokes;
+    if (!Array.isArray(rawStrokes)) continue;
+    const cleaned: EditableStroke[] = [];
+    for (let i = 0; i < rawStrokes.length; i++) {
+      const s = rawStrokes[i];
+      if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+      const obj = s as Record<string, unknown>;
+      if (!Array.isArray(obj.pts)) continue;
+      const pts: number[] = [];
+      for (let j = 0; j < obj.pts.length; j++) {
+        const v = obj.pts[j];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          pts.push(Math.round(v * 10) / 10);
+        }
+      }
+      if (pts.length < 2 || pts.length % 2 !== 0) continue;
+      const entry: EditableStroke = {
+        id: typeof obj.id === 'string' && obj.id.length > 0 ? obj.id : `s${i}`,
+        pts,
+        closed: Boolean(obj.closed),
+        freeStart: typeof obj.freeStart === 'boolean' ? obj.freeStart : true,
+        freeEnd: typeof obj.freeEnd === 'boolean' ? obj.freeEnd : true,
+      };
+      if (obj.isDot === true) entry.isDot = true;
+      if (typeof obj.dotScale === 'number' && Number.isFinite(obj.dotScale)) {
+        entry.dotScale = Math.round(Math.max(0.4, Math.min(2.5, obj.dotScale)) * 100) / 100;
+      }
+      if (obj.deleted === true) entry.deleted = true;
+      if (obj.reversed === true) entry.reversed = true;
+      cleaned.push(entry);
+    }
+    if (cleaned.length > 0) {
+      const edit: GlyphStrokeEdit = { strokes: cleaned };
+      out[glyphId] = edit;
+    }
+  }
+  return out;
+}
+
+export function loadStrokeEditsFromStorage(): StrokeEditsMap {
+  try {
+    const raw = localStorage.getItem(GLYPH_STROKE_EDITS_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeStrokeEdits(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+export function saveStrokeEditsToStorage(map: StrokeEditsMap): void {
+  try {
+    if (Object.keys(map).length === 0) {
+      localStorage.removeItem(GLYPH_STROKE_EDITS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(GLYPH_STROKE_EDITS_STORAGE_KEY, JSON.stringify(map));
+    }
   } catch {
     // Ignore storage quota / privacy mode errors
   }

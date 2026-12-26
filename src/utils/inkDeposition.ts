@@ -151,7 +151,7 @@ export interface GlyphInkSample {
 export interface GlyphInkSessionOptions {
   /** Smooth adjacent correlation slightly more for connected cursive / Arabic joins */
   isCursiveConnected: boolean;
-  /** Weight of gradual baseline pressure wave (0 - 1) */
+  /** Weight of gradual baseline pressure wave (0 - 3.0) */
   pressureVariation: number;
 }
 
@@ -218,7 +218,7 @@ export function createGlyphInkSessionModel(
         lastWasGlideDip = false;
       }
 
-      const pressureWeight = 0.24 + options.pressureVariation * 0.28;
+      const pressureWeight = 0.24 + options.pressureVariation * 0.36;
       const raw =
         pressureSignal * pressureWeight +
         wordTendency * 0.28 +
@@ -436,7 +436,7 @@ function computeLocalStrokeCoverage(
 
 export interface InkDepositionParams {
   edgeRoughness: number; // 0 - 1
-  pressureVariation: number; // 0 - 1
+  pressureVariation: number; // 0 - 3.0
   inkFlowVariation: number; // 0 - 1 (secondary subtle intra-stroke density)
   inkAccumulation: number; // 0 - 1 (subtle intersections, joins & tight bends)
   terminalVariation: number; // 0 - 1 (subtle pen-down / pen-lift stroke endings)

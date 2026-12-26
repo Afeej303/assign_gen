@@ -45,7 +45,7 @@ export interface LineOverride {
   fontSizeMultiplier?: number; // 0.5 - 3.0
   lineSpacingMultiplier?: number; // 0.5 - 4.0
   messiness?: number; // 0 - 1
-  pressureVariation?: number; // 0 - 1
+  pressureVariation?: number; // 0 - 3.0 (0% - 300%)
   inkColor?: string; // hex color override
   direction?: 'auto' | TextDirection;
 }
@@ -132,19 +132,24 @@ export interface HandwritingConfig {
   // Procedural Perturbation & Ink Density Variation
   messiness: number; // 0 - 1
   letterInkVariation: number; // 0 - 1 (primary correlated glyph-to-glyph ink density variation)
-  pressureVariation: number; // 0 - 1 (continuous gradual baseline pressure tendency)
+  pressureVariation: number; // 0 - 3.0 (0% - 300% continuous baseline pressure drift & per-glyph variance)
   inkFlowVariation: number; // 0 - 1 (secondary subtle intra-stroke density modulation)
   inkAccumulation: number; // 0 - 1 (subtle intersection & slow-turn darkening)
   terminalVariation: number; // 0 - 1 (natural pen-down / pen-lift endings)
   edgeRoughness: number; // 0 - 1 (restrained micro-irregularity)
+  edgeWear: number; // 0 - 1 (subtle uneven 3x-resolution edge erosion before downscaling; 0 = off)
+  underlineWobble: number; // 0 - 1 (continuous hand-drawn underline wobble & tilt)
+  underlineOffset: number; // 0.12 - 0.50 (distance below baseline as fraction of fontSize)
+  underlineRuler: boolean; // true = crisp straight ruler-drawn underline
   glyphVariantMixing: boolean;
   latinGlyphWarp: boolean; // Prototype Option 2: smooth per-glyph warp on non-cursive Latin only
   latinInkTexture: boolean; // Optional ballpoint grain & darkness variation inside Latin strokes
   myHandwritingStrokeWidth: number; // 2.5 - 14.0 px normalized sheet-1 stroke width for My Handwriting centerline redraw
   myHandwritingStrokeToORatio: number; // stroke width divided by mean normalized "o" height (default 0.115 -> ~7.0 px)
   myHandwritingSmoothing: number; // 0 - 1 corner-preserving pixel-kink smoothing
-  myHandwritingPressureStrength: number; // 0 - 1 rule-based downstroke / start-pool / turn-pool / taper strength
-  myHandwritingTaperEnabled: boolean; // taper open stroke ends (mainly exits; never joins or dots)
+  myHandwritingPressureStrength: number; // 0 - 3.0 (0% - 300% rule-based downstroke / start-pool / turn-pool / taper strength)
+  myHandwritingTaperStrength: number; // 0 - 1 free-end taper strength (0% = none; tip never below 40% width)
+  myHandwritingTaperLengthPct: number; // 0.04 - 0.35 taper length as % of each stroke (capped in px)
   myHandwritingInkSpacing: boolean; // true = row-by-row ink-distance spacing; false = old metrics spacing
   myHandwritingLetterGap: number; // target horizontal ink gap between neighbouring glyphs, in "o"-width units
   myHandwritingLetterGapVariation: number; // 0 - 0.8 seeded random variation per letter gap
@@ -176,6 +181,8 @@ export interface HandwritingConfig {
   // Scanned Document Effects & Export
   scanEnabled: boolean;
   scanNoise: number; // 0 - 1
+  scanLighting: number; // 0 - 1 uneven directional lighting across final page
+  scanColorShift: number; // 0 - 1 subtle warm/cool scanner color cast shift
   scanVignette: number; // 0 - 1
   scanContrast: number; // 0 - 1
   scanRotation: number; // 0 - 2.5 degrees max

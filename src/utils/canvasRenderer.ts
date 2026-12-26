@@ -13,7 +13,8 @@ import {
   DEFAULT_CENTERLINE_PRESSURE,
   DEFAULT_CENTERLINE_SMOOTHING,
   DEFAULT_CENTERLINE_WIDTH_PX,
-  DEFAULT_TAPER_ENABLED,
+  DEFAULT_TAPER_LENGTH_PCT,
+  DEFAULT_TAPER_STRENGTH,
   getCenterlineGlyphCanvas,
   getGlyphInkProfile,
   type GlyphInkProfile,
@@ -363,7 +364,7 @@ function wrapGlyphRunsForLine(
   );
   const bulletIndent = line.blockType === 'bullet' ? Math.max(34, fontSize * 1.02) : 0;
   const maxWidth = Math.max(220, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent);
-  const { manifest, overrides, images, centerlines, fallbackIds, reversedStrokes } = glyphCtx.data;
+  const { manifest, overrides, images, centerlines, fallbackIds, reversedStrokes, strokeEdits } = glyphCtx.data;
   const glyphScale = (fontSize * 0.72) / manifest.commonCapHeightPx;
   const useInkSpacing = config.myHandwritingInkSpacing ?? true;
   const meanOWidthNorm = computeMeanNormalizedOWidth(manifest);
@@ -377,9 +378,16 @@ function wrapGlyphRunsForLine(
   );
   const pressureStrength = Math.max(
     0,
-    Math.min(1, config.myHandwritingPressureStrength ?? DEFAULT_CENTERLINE_PRESSURE)
+    Math.min(3, config.myHandwritingPressureStrength ?? DEFAULT_CENTERLINE_PRESSURE)
   );
-  const taperEnabled = config.myHandwritingTaperEnabled ?? DEFAULT_TAPER_ENABLED;
+  const taperStrength = Math.max(
+    0,
+    Math.min(1, config.myHandwritingTaperStrength ?? DEFAULT_TAPER_STRENGTH)
+  );
+  const taperLengthPct = Math.max(
+    0.03,
+    Math.min(0.4, config.myHandwritingTaperLengthPct ?? DEFAULT_TAPER_LENGTH_PCT)
+  );
 
   // Ink-distance spacing parameters (relative to mean normalized "o" width)
   const targetLetterGapNorm =
@@ -537,7 +545,9 @@ function wrapGlyphRunsForLine(
         centerlines,
         useOriginal,
         reversedStrokes,
-        taperEnabled
+        taperStrength,
+        taperLengthPct,
+        strokeEdits
       );
     }
 
@@ -714,7 +724,8 @@ function wrapGlyphRunsForLine(
           measured[i].ce.char,
           prof,
           desiredGapNorm,
-          meanOWidthNorm
+          meanOWidthNorm,
+          minLetterGapNorm
         );
         const nextDrawX = relDrawXNorm[i - 1] + delta;
         relDrawXNorm.push(nextDrawX);
@@ -746,7 +757,8 @@ function wrapGlyphRunsForLine(
               item.ce.char,
               prof,
               desiredGapNorm,
-              meanOWidthNorm
+              meanOWidthNorm,
+              minLetterGapNorm
             );
         }
         const inkEndNorm = drawXNorm + prof.maxInkX;
@@ -1668,9 +1680,20 @@ function drawWarpedLatinGlyph(
   ctx.drawImage(oCanvas, 0, 0, physOutW, physOutH, destX, destY, logicalOutW, destH);
 }
 
+interface UnderlineOptions {
+  wobble: number; // 0 - 1
+  offsetRatio: number; // fraction of fontSize below baseline
+  ruler: boolean;
+  strokeWidthPx: number;
+  seed: number;
+  isRtl?: boolean;
+  alphaOverride?: number;
+}
+
 /**
- * Draws an organic hand-drawn underline calibrated to the active pen profile width
- * and inheriting the exact selected ink color (clean rgba(r, g, b, alpha)).
+ * Draws either a crisp ruler-drawn line or a single continuous hand-drawn underline
+ * ribbon using the exact same ink color and opacity layer as the text so Edge Wear
+ * and scan effects apply identically to both.
  */
 function drawOrganicUnderline(
   ctx: CanvasRenderingContext2D,
@@ -1679,41 +1702,345 @@ function drawOrganicUnderline(
   baselineY: number,
   fontSize: number,
   rgb: RgbColor,
-  tool: WritingTool,
-  penProfile: PenProfileSpec,
+  _tool: WritingTool,
+  _penProfile: PenProfileSpec,
   inkDensity: number,
-  messiness: number,
+  _messiness: number,
   pressureVariation: number,
   localPressure: number,
-  rng: () => number
+  opts: UnderlineOptions
 ) {
-  const width = Math.abs(endX - startX);
-  if (width < 4) return;
+  const spanLen = Math.abs(endX - startX);
+  if (spanLen < 3) return;
 
-  const yOffset = Math.max(4, fontSize * 0.14);
-  const underlineY = baselineY + yOffset;
-  const alpha = Math.max(
-    0.56,
-    Math.min(0.92, inkDensity * 0.82 * (1 + localPressure * pressureVariation * 0.1))
-  );
+  const isRtl = Boolean(opts.isRtl);
+  const dir = isRtl ? -1 : 1;
+  const textStartX = isRtl ? Math.max(startX, endX) : Math.min(startX, endX);
+  const textEndX = isRtl ? Math.min(startX, endX) : Math.max(startX, endX);
+
+  const yOffset = Math.max(4, fontSize * opts.offsetRatio);
+  const baseLineY = baselineY + yOffset;
+  const baseWidth = Math.max(0.95, opts.strokeWidthPx);
+  const alpha =
+    opts.alphaOverride !== undefined
+      ? opts.alphaOverride
+      : Math.max(
+          0.62,
+          Math.min(0.95, inkDensity * 0.88 * (1 + localPressure * pressureVariation * 0.08))
+        );
 
   ctx.save();
+  ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha.toFixed(3)})`;
   ctx.strokeStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha.toFixed(3)})`;
-  ctx.lineWidth =
-    tool === 'marker'
-      ? Math.max(2.0, penProfile.underlineWidthPx * 1.7)
-      : penProfile.underlineWidthPx;
-  ctx.lineCap = 'round';
 
-  const midX = (startX + endX) / 2;
-  const wave = (rng() - 0.5) * (0.8 + messiness * 2.4);
-  const endDrift = (rng() - 0.5) * (0.6 + messiness * 1.8);
+  // Ruler-drawn crisp straight line (no wobble, tilt, overshoot, or exit taper)
+  if (opts.ruler) {
+    ctx.lineWidth = baseWidth;
+    ctx.lineCap = 'butt';
+    ctx.beginPath();
+    ctx.moveTo(textStartX, baseLineY);
+    ctx.lineTo(textEndX, baseLineY);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
 
+  const rng = createSeededRng(opts.seed);
+  const wobble = Math.max(0, Math.min(1, opts.wobble));
+
+  // Seeded start/end overshoot or undershoot (varies each occurrence)
+  const startShift = (rng() - 0.44) * fontSize * 0.24; // >0 starts slightly before text
+  const endShift = (rng() - 0.28) * fontSize * 0.34; // >0 ends slightly past text
+  const minDrawLen = Math.max(4, spanLen * 0.65);
+
+  let sX = textStartX - dir * startShift;
+  let eX = textEndX + dir * endShift;
+  if (dir * (eX - sX) < minDrawLen) {
+    eX = sX + dir * minDrawLen;
+  }
+  const totalLen = Math.abs(eX - sX);
+
+  // Small natural wrist tilt (not flat, never steep)
+  const tiltAmp = (0.35 + wobble * 1.45) * Math.min(1.6, totalLen / 160);
+  const maxTilt = Math.max(1.4, fontSize * 0.12);
+  const tiltPx = Math.max(-maxTilt, Math.min(maxTilt, (rng() - 0.5) * 2 * tiltAmp));
+
+  // Smooth low-frequency wobble (single arc + gentle wave; strictly NOT a zigzag)
+  const centerBow = (rng() - 0.5) * fontSize * 0.065 * (0.25 + wobble * 0.9);
+  const amp1 = fontSize * 0.036 * wobble * (0.6 + rng() * 0.55);
+  const freq1 = 0.65 + rng() * 0.75;
+  const phase1 = rng() * Math.PI * 2;
+  const amp2 = amp1 * 0.28;
+  const freq2 = freq1 * 1.85 + 0.35;
+  const phase2 = rng() * Math.PI * 2;
+
+  const steps = Math.max(12, Math.min(180, Math.ceil(totalLen / 2.5)));
+  const ptsX = new Float32Array(steps + 1);
+  const ptsY = new Float32Array(steps + 1);
+  const halfW = new Float32Array(steps + 1);
+
+  const taperStartT = 0.77 + rng() * 0.06; // light taper over final ~17-23%
+  const pressurePhase = rng() * Math.PI * 2;
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = sX + (eX - sX) * t;
+    const y =
+      baseLineY +
+      (t - 0.5) * tiltPx +
+      Math.sin(t * Math.PI) * centerBow +
+      Math.sin(t * Math.PI * 2 * freq1 + phase1) * amp1 +
+      Math.sin(t * Math.PI * 2 * freq2 + phase2) * amp2;
+
+    ptsX[i] = x;
+    ptsY[i] = y;
+
+    // Gentle start settle, subtle natural width breathing, light taper at exit end
+    let wFactor = 1.0 + Math.sin(t * Math.PI * 2 + pressurePhase) * (0.04 * wobble);
+    if (t < 0.06) {
+      const u = t / 0.06;
+      wFactor *= 0.88 + 0.12 * u;
+    }
+    if (t > taperStartT) {
+      const u = (t - taperStartT) / (1 - taperStartT);
+      const ease = u * u * (3 - 2 * u); // smoothstep
+      wFactor *= 1.0 - 0.52 * ease; // light taper down to ~48% width at tip
+    }
+    halfW[i] = Math.max(0.35, baseWidth * 0.5 * wFactor);
+  }
+
+  // Compute unit normals along the polyline
+  const nx = new Float32Array(steps + 1);
+  const ny = new Float32Array(steps + 1);
+  for (let i = 0; i <= steps; i++) {
+    const i0 = Math.max(0, i - 1);
+    const i1 = Math.min(steps, i + 1);
+    const dx = ptsX[i1] - ptsX[i0];
+    const dy = ptsY[i1] - ptsY[i0];
+    const len = Math.hypot(dx, dy) || 1;
+    nx[i] = -dy / len;
+    ny[i] = dx / len;
+  }
+
+  // Build single continuous closed ribbon polygon with rounded start & exit caps
   ctx.beginPath();
-  ctx.moveTo(startX, underlineY + (rng() - 0.5) * messiness * 1.1);
-  ctx.quadraticCurveTo(midX, underlineY + wave, endX, underlineY + endDrift);
-  ctx.stroke();
+  ctx.moveTo(ptsX[0] + nx[0] * halfW[0], ptsY[0] + ny[0] * halfW[0]);
+  for (let i = 1; i <= steps; i++) {
+    ctx.lineTo(ptsX[i] + nx[i] * halfW[i], ptsY[i] + ny[i] * halfW[i]);
+  }
+
+  // Rounded exit endcap
+  const endAngle = Math.atan2(ny[steps], nx[steps]);
+  ctx.arc(ptsX[steps], ptsY[steps], halfW[steps], endAngle, endAngle + Math.PI, dir < 0);
+
+  for (let i = steps - 1; i >= 0; i--) {
+    ctx.lineTo(ptsX[i] - nx[i] * halfW[i], ptsY[i] - ny[i] * halfW[i]);
+  }
+
+  // Rounded start endcap
+  const startAngle = Math.atan2(-ny[0], -nx[0]);
+  ctx.arc(ptsX[0], ptsY[0], halfW[0], startAngle, startAngle + Math.PI, dir < 0);
+
+  ctx.closePath();
+  ctx.fill();
   ctx.restore();
+}
+
+/** Fast deterministic value noise in [0, 1] anchored in logical coordinates. */
+function edgeWearHash(ix: number, iy: number, salt: number): number {
+  let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(salt, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
+  h = h ^ (h >>> 16);
+  return (h >>> 0) / 4294967295;
+}
+
+function edgeWearNoise2D(x: number, y: number, salt: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+
+  const a = edgeWearHash(ix, iy, salt);
+  const b = edgeWearHash(ix + 1, iy, salt);
+  const c = edgeWearHash(ix, iy + 1, salt);
+  const d = edgeWearHash(ix + 1, iy + 1, salt);
+
+  const ab = a + (b - a) * ux;
+  const cd = c + (d - c) * ux;
+  return ab + (cd - ab) * uy;
+}
+
+/**
+ * Applies a subtle, uneven, topology-preserving edge erosion to a transparent ink canvas
+ * rendered at 3x logical resolution (before downscaling).
+ *
+ * - Strictly no-op when edgeWear <= 0.001.
+ * - Erodes only boundary pixels that have solid interior support.
+ * - Protects thin 1-2px necks, punctuation dots, and tiny strokes so nothing breaks
+ *   or disappears.
+ */
+function applyEdgeWear(
+  canvas: HTMLCanvasElement,
+  edgeWear: number,
+  renderScale: number,
+  pageSeed: number
+) {
+  if (edgeWear <= 0.001) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 6 || h < 6) return;
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+  const total = w * h;
+
+  // Copy alpha channel and find tight ink bounding box so empty margins are skipped
+  const srcA = new Uint8Array(total);
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < h; y++) {
+    const rowPix = y * w;
+    let rowIdx = rowPix * 4 + 3;
+    for (let x = 0; x < w; x++) {
+      const a = data[rowIdx];
+      srcA[rowPix + x] = a;
+      if (a !== 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      rowIdx += 4;
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return;
+
+  const x0 = Math.max(2, minX);
+  const y0 = Math.max(2, minY);
+  const x1 = Math.min(w - 3, maxX);
+  const y1 = Math.min(h - 3, maxY);
+
+  const invScale = 1 / renderScale;
+  const salt1 = (pageSeed * 313 + 71) | 0;
+  const salt2 = (pageSeed * 977 + 193) | 0;
+  const wear = Math.max(0, Math.min(1, edgeWear));
+  const threshold = 0.56 - wear * 0.34;
+  const secondRimActive = wear > 0.32;
+  const secondRimStrength = secondRimActive ? (wear - 0.32) / 0.68 : 0;
+
+  for (let y = y0; y <= y1; y++) {
+    const row = y * w;
+    const ly = y * invScale;
+    const rowUp = row - w;
+    const rowDn = row + w;
+
+    for (let x = x0; x <= x1; x++) {
+      const p = row + x;
+      const a = srcA[p];
+      if (a === 0) continue;
+
+      const aL = srcA[p - 1];
+      const aR = srcA[p + 1];
+      const aU = srcA[rowUp + x];
+      const aD = srcA[rowDn + x];
+      const aUL = srcA[rowUp + x - 1];
+      const aUR = srcA[rowUp + x + 1];
+      const aDL = srcA[rowDn + x - 1];
+      const aDR = srcA[rowDn + x + 1];
+
+      // Fast skip for solid interior pixels not adjacent to any softer edge
+      let min8 = aL;
+      if (aR < min8) min8 = aR;
+      if (aU < min8) min8 = aU;
+      if (aD < min8) min8 = aD;
+      if (aUL < min8) min8 = aUL;
+      if (aUR < min8) min8 = aUR;
+      if (aDL < min8) min8 = aDL;
+      if (aDR < min8) min8 = aDR;
+
+      const isOuterEdge = min8 < a;
+      let isNearEdge = false;
+      if (!isOuterEdge && secondRimActive) {
+        // Check distance-2 ring to allow subtle uneven bite slightly past outer rim
+        if (
+          srcA[p - 2] < 160 ||
+          srcA[p + 2] < 160 ||
+          srcA[row - 2 * w + x] < 160 ||
+          srcA[row + 2 * w + x] < 160
+        ) {
+          isNearEdge = true;
+        }
+      }
+      if (!isOuterEdge && !isNearEdge) continue;
+
+      // 3x3 neighborhood solid count & opposite-side bridge guard
+      let solid3 = 0;
+      if (aL >= 128) solid3++;
+      if (aR >= 128) solid3++;
+      if (aU >= 128) solid3++;
+      if (aD >= 128) solid3++;
+      if (aUL >= 128) solid3++;
+      if (aUR >= 128) solid3++;
+      if (aDL >= 128) solid3++;
+      if (aDR >= 128) solid3++;
+
+      // Never erode thin tips or 1px necks
+      if (solid3 < 4) continue;
+      if ((aL < 110 && aR < 110) || (aU < 110 && aD < 110)) continue;
+      if (solid3 < 5 && ((aUL < 110 && aDR < 110) || (aUR < 110 && aDL < 110))) continue;
+
+      // 5x5 neighborhood solid count protects small dots, commas, and thin strokes
+      let solid5 = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        const rOff = (y + dy) * w + x;
+        if (srcA[rOff - 2] >= 128) solid5++;
+        if (srcA[rOff - 1] >= 128) solid5++;
+        if (srcA[rOff] >= 128) solid5++;
+        if (srcA[rOff + 1] >= 128) solid5++;
+        if (srcA[rOff + 2] >= 128) solid5++;
+      }
+      if (isOuterEdge && solid5 <= 13) continue;
+      if (!isOuterEdge && (solid3 < 6 || solid5 <= 17)) continue;
+
+      // Smooth logical-coordinate 2-octave noise so erosion matches between preview & export
+      const lx = x * invScale;
+      const nCoarse = edgeWearNoise2D(lx * 0.52, ly * 0.52, salt1);
+      const nFine = edgeWearNoise2D(lx * 1.45, ly * 1.45, salt2);
+      const n = nCoarse * 0.68 + nFine * 0.32;
+
+      const rawMask = (n - threshold) * 2.55;
+      if (rawMask <= 0) continue;
+      const mask = rawMask > 1 ? 1 : rawMask;
+
+      // Gradually soften erosion strength on smaller/thinner features
+      const supportScale = solid5 < 16 ? 0.45 : solid5 < 19 ? 0.78 : 1.0;
+
+      if (isOuterEdge) {
+        const erodeStrength = Math.min(0.92, mask * (0.34 + wear * 0.58) * supportScale);
+        const targetA = min8 * 0.35;
+        const newA = Math.round(a - (a - targetA) * erodeStrength);
+        data[p * 4 + 3] = newA < 0 ? 0 : newA;
+      } else if (isNearEdge) {
+        // Gentle secondary nibble strictly on thick strokes at higher Edge Wear
+        const innerMask = Math.max(0, (n - (threshold + 0.14)) * 2.7);
+        if (innerMask <= 0) continue;
+        const erodeStrength = Math.min(0.55, innerMask * secondRimStrength * 0.46);
+        const newA = Math.round(a * (1 - erodeStrength));
+        data[p * 4 + 3] = newA < 0 ? 0 : newA;
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
 }
 
 function drawBulletDot(
@@ -1945,7 +2272,7 @@ function renderLtrVisualLine(
           const fillStr = `rgba(${inkStyle.r}, ${inkStyle.g}, ${inkStyle.b}, ${inkStyle.alpha.toFixed(3)})`;
 
           const pressureGeoScale =
-            1 + sample.pressureSignal * vl.pressureVariation * 0.006;
+            1 + sample.pressureSignal * vl.pressureVariation * 0.015;
           const scaleX = sharedScaleJitterX * edgeFactor * pressureGeoScale;
           const scaleY = sharedScaleJitterY * pressureGeoScale;
 
@@ -2056,7 +2383,7 @@ function renderLtrVisualLine(
 
         // Micro-restrained pressure coupling (±0.6% max — preserves physical stroke width)
         const pressureGeoScale =
-          1 + glyphSample.pressureSignal * vl.pressureVariation * 0.006;
+          1 + glyphSample.pressureSignal * vl.pressureVariation * 0.015;
 
         const charJitterX = (rng() * 2 - 1) * (0.18 + vl.messiness * 0.55);
         const charJitterY = (rng() * 2 - 1) * maxCharY;
@@ -2127,6 +2454,11 @@ function renderLtrVisualLine(
       const endProgress = Math.max(0, Math.min(1, (cursorX - startX) / vl.availableWidth));
       const runEndY = baseY + baselineDrift(endProgress);
       const midPressure = pressureAt((startProgress + endProgress) * 0.5, 0.5);
+      const fontScale = vl.fontSize / 32;
+      const strokeW =
+        config.tool === 'marker'
+          ? Math.max(1.9, penProfile.underlineWidthPx * fontScale * 1.6)
+          : Math.max(1.0, penProfile.underlineWidthPx * fontScale);
       drawOrganicUnderline(
         ctx,
         runStartX,
@@ -2140,7 +2472,14 @@ function renderLtrVisualLine(
         vl.messiness,
         vl.pressureVariation,
         midPressure,
-        rng
+        {
+          wobble: config.underlineWobble ?? 0.35,
+          offsetRatio: config.underlineOffset ?? 0.42,
+          ruler: Boolean(config.underlineRuler),
+          strokeWidthPx: strokeW,
+          seed: (lineSeed * 31 + Math.round(runStartX * 7) + Math.round(cursorX * 3)) | 0,
+          isRtl: false,
+        }
       );
     }
   }
@@ -2362,7 +2701,7 @@ function renderRtlVisualLine(
         wordFill = grad;
       }
 
-      const pressureGeoScale = 1 + avgPressure * vl.pressureVariation * 0.006;
+      const pressureGeoScale = 1 + avgPressure * vl.pressureVariation * 0.015;
       const wordY = baseY + baselineDrift(progress) + (rng() * 2 - 1) * maxWordY;
       const wordAngle = (rng() * 2 - 1) * maxWordRotRad;
       const scaleX = (1 + (rng() * 2 - 1) * maxWordScale) * edgeFactor * pressureGeoScale;
@@ -2396,6 +2735,11 @@ function renderRtlVisualLine(
       const endProgress = Math.max(0, Math.min(1, (rightEdge - cursorX) / vl.availableWidth));
       const runEndY = baseY + baselineDrift(endProgress);
       const midPressure = pressureAt((startProgress + endProgress) * 0.5, 0.5);
+      const fontScale = vl.fontSize / 32;
+      const strokeW =
+        config.tool === 'marker'
+          ? Math.max(1.9, penProfile.underlineWidthPx * fontScale * 1.6)
+          : Math.max(1.0, penProfile.underlineWidthPx * fontScale);
       drawOrganicUnderline(
         ctx,
         runStartX,
@@ -2409,7 +2753,14 @@ function renderRtlVisualLine(
         vl.messiness,
         vl.pressureVariation,
         midPressure,
-        rng
+        {
+          wobble: config.underlineWobble ?? 0.35,
+          offsetRatio: config.underlineOffset ?? 0.42,
+          ruler: Boolean(config.underlineRuler),
+          strokeWidthPx: strokeW,
+          seed: (lineSeed * 37 + Math.round(runStartX * 7) + Math.round(cursorX * 3)) | 0,
+          isRtl: true,
+        }
       );
     }
   }
@@ -2447,10 +2798,38 @@ function drawReverseBleedThrough(
   ctx.restore();
 }
 
+function downscaleCanvas(
+  source: HTMLCanvasElement,
+  targetWidth: number,
+  targetHeight: number
+): HTMLCanvasElement {
+  if (source.width === targetWidth && source.height === targetHeight) {
+    return source;
+  }
+  const out = document.createElement('canvas');
+  out.width = targetWidth;
+  out.height = targetHeight;
+  const ctx = out.getContext('2d');
+  if (!ctx) return source;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, targetWidth, targetHeight);
+  return out;
+}
+
+/**
+ * Applies physical flatbed/camera scan effects to the FINAL composited page
+ * (AFTER all paper, ruling, bleed-through, Arabic, and Latin/"My Handwriting"
+ * text layers are drawn together).
+ *
+ * All effects (blur, noise, uneven lighting, color shift, vignette, contrast,
+ * and tilt) are parameterized in logical 1240×1754 coordinates so supersampled
+ * preview (150 DPI) and export (300 DPI) match faithfully.
+ */
 function applyScannedPostProcess(
   sourceCanvas: HTMLCanvasElement,
   config: HandwritingConfig,
-  renderScale: number,
+  internalScale: number,
   pageSeed: number
 ): HTMLCanvasElement {
   const pageWidth = sourceCanvas.width;
@@ -2473,49 +2852,120 @@ function applyScannedPostProcess(
   const angleRad = (angleDeg * Math.PI) / 180;
   const scale = 1 - Math.abs(angleDeg) * 0.0075;
 
+  // 1. Whole-page tilt + very slight optical lens blur over final composited page (ink + paper)
+  const clampedBlurLogical = Math.max(0, Math.min(0.35, config.scanBlur));
   ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.translate(pageWidth / 2, pageHeight / 2);
   ctx.rotate(angleRad);
   ctx.scale(scale, scale);
   ctx.shadowColor = 'rgba(18, 22, 28, 0.22)';
-  ctx.shadowBlur = 16 * renderScale;
-  if (config.scanBlur > 0.01) {
-    ctx.filter = `blur(${(config.scanBlur * renderScale).toFixed(2)}px)`;
+  ctx.shadowBlur = 16 * internalScale;
+  if (clampedBlurLogical > 0.005) {
+    ctx.filter = `blur(${(clampedBlurLogical * internalScale).toFixed(2)}px)`;
   }
   ctx.drawImage(sourceCanvas, -pageWidth / 2, -pageHeight / 2);
   ctx.restore();
 
-  if (config.scanNoise > 0.01 || config.scanContrast > 0.01) {
+  // 2. Uneven directional scanner / overhead lighting applied over BOTH text and paper
+  const lightingStrength = Math.max(0, Math.min(1, config.scanLighting ?? 0.28));
+  if (lightingStrength > 0.01) {
+    ctx.save();
+    // Diagonal lamp falloff (brighter top-left/top-right, subtly dimmer opposite corner)
+    const lampAngle = rng() * 0.6 - 0.3;
+    const x0 = pageWidth * (0.12 + lampAngle * 0.15);
+    const x1 = pageWidth * (0.88 - lampAngle * 0.15);
+    const lampGrad = ctx.createLinearGradient(x0, 0, x1, pageHeight);
+    lampGrad.addColorStop(0, `rgba(255, 253, 246, ${(lightingStrength * 0.09).toFixed(3)})`);
+    lampGrad.addColorStop(0.45, 'rgba(0, 0, 0, 0)');
+    lampGrad.addColorStop(1, `rgba(34, 30, 26, ${(lightingStrength * 0.16).toFixed(3)})`);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = lampGrad;
+    ctx.fillRect(0, 0, pageWidth, pageHeight);
+
+    // Subtle soft secondary illumination falloff from one side edge
+    const sideGrad = ctx.createRadialGradient(
+      pageWidth * (0.28 + rng() * 0.44),
+      pageHeight * (0.2 + rng() * 0.25),
+      pageWidth * 0.08,
+      pageWidth * 0.5,
+      pageHeight * 0.5,
+      pageHeight * 0.72
+    );
+    sideGrad.addColorStop(0, `rgba(255, 254, 249, ${(lightingStrength * 0.06).toFixed(3)})`);
+    sideGrad.addColorStop(1, `rgba(28, 25, 22, ${(lightingStrength * 0.12).toFixed(3)})`);
+    ctx.fillStyle = sideGrad;
+    ctx.fillRect(0, 0, pageWidth, pageHeight);
+    ctx.restore();
+  }
+
+  // 3. Deterministic noise (anchored in logical 1240×1754 coords so preview == export),
+  //    subtle scanner color shift (warm/cool sensor cast), and contrast boost
+  const colorShift = Math.max(0, Math.min(1, config.scanColorShift ?? 0.26));
+  if (config.scanNoise > 0.01 || config.scanContrast > 0.01 || colorShift > 0.01) {
     const imgData = ctx.getImageData(0, 0, pageWidth, pageHeight);
     const data = imgData.data;
     const noiseAmp = config.scanNoise * 22;
     const contrastFactor = 1 + config.scanContrast * 0.52;
 
-    let x = (pageSeed * 747796405 + 2891336453) | 0;
-    if (x === 0) x = 123456789;
+    // Gentle flatbed RGB sensor cast (deterministic per page seed)
+    const castBias = (rng() - 0.5) * 2; // -1 (cool) to +1 (warm), slight warm skew
+    const shiftBaseR = (castBias * 0.45 + 0.55) * colorShift * 8.5;
+    const shiftBaseG = (castBias * 0.12 - 0.05) * colorShift * 4.5;
+    const shiftBaseB = (-castBias * 0.48 - 0.52) * colorShift * 9.5;
+    // Slight top-to-bottom tint drift across scanner bar
+    const driftR = -colorShift * 3.0;
+    const driftB = colorShift * 4.0;
 
-    for (let i = 0; i < data.length; i += 4) {
-      let grain = 0;
-      if (noiseAmp > 0.1) {
-        x ^= x << 13;
-        x ^= x >>> 17;
-        x ^= x << 5;
-        grain = ((x >>> 0) / 4294967295 - 0.5) * noiseAmp;
-      }
+    const invScale = 1 / internalScale;
+    const invH = 1 / Math.max(1, pageHeight);
+    const seedSalt = (pageSeed * 747796405 + 2891336453) | 0;
 
-      for (let c = 0; c < 3; c++) {
-        let v = data[i + c];
-        if (config.scanContrast > 0.01) {
-          v = (v - 128) * contrastFactor + 128;
+    for (let y = 0; y < pageHeight; y++) {
+      const ly = (y * invScale) | 0;
+      const yf = y * invH;
+      const rowShiftR = shiftBaseR + driftR * yf;
+      const rowShiftG = shiftBaseG;
+      const rowShiftB = shiftBaseB + driftB * yf;
+      const rowSeed = (Math.imul(ly + 17, 374761393) ^ seedSalt) | 0;
+      const rowOffset = y * pageWidth * 4;
+
+      for (let x = 0; x < pageWidth; x++) {
+        const px = rowOffset + x * 4;
+        let grain = 0;
+        if (noiseAmp > 0.1) {
+          const lx = (x * invScale) | 0;
+          let h = (Math.imul(lx + 11, 668265263) ^ rowSeed) | 0;
+          h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
+          h = h ^ (h >>> 16);
+          grain = ((h >>> 0) / 4294967295 - 0.5) * noiseAmp;
         }
-        v += grain;
-        data[i + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+
+        let r = data[px];
+        let g = data[px + 1];
+        let b = data[px + 2];
+
+        if (config.scanContrast > 0.01) {
+          r = (r - 128) * contrastFactor + 128;
+          g = (g - 128) * contrastFactor + 128;
+          b = (b - 128) * contrastFactor + 128;
+        }
+
+        r += grain + rowShiftR;
+        g += grain + rowShiftG;
+        b += grain + rowShiftB;
+
+        data[px] = r < 0 ? 0 : r > 255 ? 255 : r;
+        data[px + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        data[px + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
       }
     }
 
     ctx.putImageData(imgData, 0, 0);
   }
 
+  // 4. Radial edge vignette over final composited page
   if (config.scanVignette > 0.01) {
     const grad = ctx.createRadialGradient(
       pageWidth * 0.5,
@@ -2545,13 +2995,16 @@ function renderMyHandwritingVisualLine(
   vl: WrappedVisualLine,
   baseY: number,
   config: HandwritingConfig,
-  glyphData: LoadedGlyphData
+  penProfile: PenProfileSpec,
+  glyphData: LoadedGlyphData,
+  lineSeed: number
 ) {
   const gl = vl.glyphLine;
   if (!gl) return;
 
   const startX = config.marginX + gl.bulletIndent;
   const inkColor = vl.inkColor || config.inkColor;
+  const inkRgb = hexToRgb(inkColor);
   const baseStrokeWidth = Math.max(
     2.5,
     Math.min(14.0, config.myHandwritingStrokeWidth ?? DEFAULT_CENTERLINE_WIDTH_PX)
@@ -2562,11 +3015,20 @@ function renderMyHandwritingVisualLine(
   );
   const pressureStrength = Math.max(
     0,
-    Math.min(1, config.myHandwritingPressureStrength ?? DEFAULT_CENTERLINE_PRESSURE)
+    Math.min(3, config.myHandwritingPressureStrength ?? DEFAULT_CENTERLINE_PRESSURE)
   );
-  const taperEnabled = config.myHandwritingTaperEnabled ?? DEFAULT_TAPER_ENABLED;
+  const pressureVariance = Math.max(0, Math.min(3, vl.pressureVariation ?? 0));
+  const taperStrength = Math.max(
+    0,
+    Math.min(1, config.myHandwritingTaperStrength ?? DEFAULT_TAPER_STRENGTH)
+  );
+  const taperLengthPct = Math.max(
+    0.03,
+    Math.min(0.4, config.myHandwritingTaperLengthPct ?? DEFAULT_TAPER_LENGTH_PCT)
+  );
   const fallbackIds = glyphData.fallbackIds;
   const reversedStrokes = glyphData.reversedStrokes;
+  const strokeEdits = glyphData.strokeEdits;
 
   if (vl.blockType === 'bullet' && vl.isFirstSubline) {
     ctx.save();
@@ -2585,21 +3047,52 @@ function renderMyHandwritingVisualLine(
 
   let underlineStart: number | null = null;
   let underlineEnd = 0;
+  let underlineIdx = 0;
+  // Exact rendered letter stroke width in logical px for My Handwriting
+  const letterStrokeWidthPx = baseStrokeWidth * gl.glyphScale;
   const flushUnderline = () => {
     if (underlineStart === null) return;
-    ctx.save();
-    ctx.strokeStyle = inkColor;
-    ctx.lineWidth = Math.max(1.1, vl.fontSize * 0.042);
-    ctx.beginPath();
-    const uy = baseY + Math.max(3, vl.fontSize * 0.14);
-    ctx.moveTo(underlineStart, uy);
-    ctx.lineTo(underlineEnd, uy);
-    ctx.stroke();
-    ctx.restore();
+    const uStart = underlineStart;
+    const uEnd = underlineEnd;
     underlineStart = null;
+    drawOrganicUnderline(
+      ctx,
+      uStart,
+      uEnd,
+      baseY,
+      vl.fontSize,
+      inkRgb,
+      config.tool,
+      penProfile,
+      config.inkDensity,
+      vl.messiness,
+      vl.pressureVariation,
+      0,
+      {
+        wobble: config.underlineWobble ?? 0.35,
+        offsetRatio: config.underlineOffset ?? 0.42,
+        ruler: Boolean(config.underlineRuler),
+        strokeWidthPx: Math.max(1.0, letterStrokeWidthPx * 0.9),
+        seed: (lineSeed * 43 + underlineIdx * 997 + Math.round(uStart * 5)) | 0,
+        isRtl: false,
+        alphaOverride: 0.96,
+      }
+    );
+    underlineIdx++;
   };
 
+  // Smooth correlated per-word + per-glyph pressure variance model for My Handwriting
+  const pressureRng = createSeededRng((lineSeed * 9176 + 523) | 0);
+  const linePressureWave = createContinuousPressureModel(lineSeed + 1777);
+  let wordPressureShift = (pressureRng() * 2 - 1) * 0.6;
+  let glyphPressureState = (pressureRng() * 2 - 1) * 0.4;
+  let glyphIdxInLine = 0;
+
   for (const item of gl.items) {
+    if (item.kind === 'space') {
+      wordPressureShift = wordPressureShift * 0.4 + (pressureRng() * 2 - 1) * 0.72;
+      wordPressureShift = Math.max(-1, Math.min(1, wordPressureShift));
+    }
     const penX = startX + item.x;
     const itemLeft = item.inkLeftX !== undefined ? startX + item.inkLeftX : penX;
     const itemRight = item.inkRightX !== undefined ? startX + item.inkRightX : penX + item.advance;
@@ -2641,17 +3134,37 @@ function renderMyHandwritingVisualLine(
     const sheetScaleFactor = item.sheet.commonScaleFactor || 1;
     const targetWidthOnSheet = baseStrokeWidth / sheetScaleFactor;
     const useOriginal = fallbackIds?.has(item.glyph.id) ?? false;
+
+    // Apply correlated per-glyph / per-word pressure variance quantized to 0.05 steps for caching
+    let effectivePressure = pressureStrength;
+    if (pressureVariance > 0.005 && pressureStrength > 0.001) {
+      const lineProgress = Math.max(0, Math.min(1, item.x / Math.max(1, vl.availableWidth)));
+      const slowWave = linePressureWave(lineProgress, (glyphIdxInLine % 7) / 6);
+      glyphPressureState = glyphPressureState * 0.42 + (pressureRng() * 2 - 1) * 0.78;
+      const combinedWave = Math.max(
+        -1.35,
+        Math.min(1.35, slowWave * 0.4 + wordPressureShift * 0.38 + glyphPressureState * 0.52)
+      );
+      const amp = pressureVariance * 0.42;
+      const rawP = pressureStrength * (1 + combinedWave * amp) + combinedWave * pressureVariance * 0.14;
+      effectivePressure = Math.max(0, Math.min(3, Math.round(rawP * 20) / 20));
+    }
+    glyphIdxInLine++;
+
     const processedCanvas = getCenterlineGlyphCanvas(
       item.glyph,
       img,
       targetWidthOnSheet,
       smoothing,
-      pressureStrength,
+      effectivePressure,
       inkColor,
       glyphData.centerlines,
       useOriginal,
       reversedStrokes,
-      taperEnabled
+      taperStrength,
+      taperLengthPct,
+      false,
+      strokeEdits
     );
 
     const sheetScale = item.sheet.commonScaleFactor * gl.glyphScale;
@@ -2686,7 +3199,18 @@ export function renderDocumentToCanvases(
   options: RenderOptions = {}
 ): RenderResult {
   const targetDpi = options.targetDpi ?? PREVIEW_DPI;
-  const renderScale = targetDpi / PREVIEW_DPI;
+  const outputScale = targetDpi / PREVIEW_DPI;
+  const outputWidth = Math.round(LOGICAL_WIDTH * outputScale);
+  const outputHeight = Math.round(LOGICAL_HEIGHT * outputScale);
+
+  // Render internally at higher resolution and downscale so ink edges are crisply anti-aliased:
+  // - When Edge Wear is 0%: exact existing 2.0× (preview) / 1.5× (export)
+  // - When Edge Wear > 0%: render at exact 3.0× logical resolution (3720×5262) for BOTH
+  //   preview and export so uneven edge erosion runs at 3× before downscaling and matches identically
+  const useEdgeWear = (config.edgeWear ?? 0) > 0.001;
+  const renderScale = useEdgeWear
+    ? 3.0
+    : outputScale * (targetDpi === PREVIEW_DPI ? 2.0 : 1.5);
   const pageWidth = Math.round(LOGICAL_WIDTH * renderScale);
   const pageHeight = Math.round(LOGICAL_HEIGHT * renderScale);
 
@@ -2782,7 +3306,15 @@ export function renderDocumentToCanvases(
       if (visualLine.direction === 'rtl') {
         renderRtlVisualLine(inkCtx, visualLine, y, config, penProfile, lineSeed, lineRng);
       } else if (visualLine.glyphLine && glyphLayerCtx && glyphData) {
-        renderMyHandwritingVisualLine(glyphLayerCtx, visualLine, y, config, glyphData);
+        renderMyHandwritingVisualLine(
+          glyphLayerCtx,
+          visualLine,
+          y,
+          config,
+          penProfile,
+          glyphData,
+          lineSeed
+        );
       } else {
         renderLtrVisualLine(
           latinCtx ?? inkCtx,
@@ -2829,6 +3361,13 @@ export function renderDocumentToCanvases(
         renderScale,
         pageSeed,
       });
+    }
+
+    if (useEdgeWear) {
+      applyEdgeWear(inkCanvas, config.edgeWear, renderScale, pageSeed);
+      if (glyphCanvas) {
+        applyEdgeWear(glyphCanvas, config.edgeWear, renderScale, pageSeed + 17);
+      }
     }
 
     inkLayers.push(inkCanvas);
@@ -2889,9 +3428,12 @@ export function renderDocumentToCanvases(
     drawLightingAndSpineShadows(ctx, config, page);
     ctx.restore();
 
-    const finalCanvas = config.scanEnabled
+    const postProcessed = config.scanEnabled
       ? applyScannedPostProcess(sheetCanvas, config, renderScale, pageSeed)
       : sheetCanvas;
+
+    // Downscale from supersampled internal canvas to target output resolution for crisp AA edges
+    const finalCanvas = downscaleCanvas(postProcessed, outputWidth, outputHeight);
 
     canvases.push(finalCanvas);
     pagesMeta.push({

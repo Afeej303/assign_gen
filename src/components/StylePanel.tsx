@@ -416,7 +416,7 @@ export function StylePanel({
                     id="slider-mh-pressure"
                     type="range"
                     min={0}
-                    max={1}
+                    max={3}
                     step={0.05}
                     value={config.myHandwritingPressureStrength ?? 0.5}
                     onChange={(e) =>
@@ -426,27 +426,84 @@ export function StylePanel({
                   />
                 </div>
               </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="slider-mh-pressure-variance" className="font-medium text-slate-800">
+                    Pressure Variance
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-700">
+                    {Math.round((config.pressureVariation ?? 0.44) * 100)}%
+                  </span>
+                </div>
+                <input
+                  id="slider-mh-pressure-variance"
+                  type="range"
+                  min={0}
+                  max={3}
+                  step={0.05}
+                  value={config.pressureVariation ?? 0.44}
+                  onChange={(e) =>
+                    onUpdateConfig({ pressureVariation: parseFloat(e.target.value) })
+                  }
+                  className="studio-slider"
+                />
+              </div>
             </div>
             <p className="text-[10px] text-slate-600">
-              Smooths pixel kinks while keeping corners/loops. Pressure adds heavier downstrokes, start &amp; turn pools, and open-end tapers.
+              Smooths pixel kinks while keeping corners/loops. Pressure (0–300%) strengthens downstrokes &amp; pools; Variance shifts pressure naturally across letters and words.
             </p>
 
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <label
-                htmlFor="toggle-mh-taper"
-                className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800"
-              >
+            <div className="grid grid-cols-2 gap-3 pt-0.5">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="slider-mh-taper-strength" className="font-medium text-slate-800">
+                    Taper Strength
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-700">
+                    {Math.round((config.myHandwritingTaperStrength ?? 0.35) * 100)}%
+                  </span>
+                </div>
                 <input
-                  id="toggle-mh-taper"
-                  type="checkbox"
-                  checked={config.myHandwritingTaperEnabled ?? true}
-                  onChange={(e) => onUpdateConfig({ myHandwritingTaperEnabled: e.target.checked })}
-                  className="accent-blue-700"
+                  id="slider-mh-taper-strength"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={config.myHandwritingTaperStrength ?? 0.35}
+                  onChange={(e) =>
+                    onUpdateConfig({ myHandwritingTaperStrength: parseFloat(e.target.value) })
+                  }
+                  className="studio-slider"
                 />
-                Taper open stroke exits
-              </label>
-              <span className="font-mono text-[10px] text-slate-500">exits only · no dots/joins</span>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="slider-mh-taper-length" className="font-medium text-slate-800">
+                    Taper Length
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-700">
+                    {Math.round((config.myHandwritingTaperLengthPct ?? 0.12) * 100)}%
+                  </span>
+                </div>
+                <input
+                  id="slider-mh-taper-length"
+                  type="range"
+                  min={0.04}
+                  max={0.35}
+                  step={0.01}
+                  value={config.myHandwritingTaperLengthPct ?? 0.12}
+                  onChange={(e) =>
+                    onUpdateConfig({ myHandwritingTaperLengthPct: parseFloat(e.target.value) })
+                  }
+                  className="studio-slider"
+                />
+              </div>
             </div>
+            <p className="text-[10px] text-slate-600">
+              Free ends only (more on exits than starts; never joins, dots, or short strokes). Length capped at 18px; tip never drops below 40% width.
+            </p>
 
             <div className="border-t border-blue-200/70 pt-2.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -781,7 +838,7 @@ export function StylePanel({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
             <label htmlFor="slider-pressure" className="font-medium text-[#374151]">
-              Pen Pressure Drift
+              Pen Pressure Drift &amp; Variance
             </label>
             <span className="font-mono tabular-nums text-[#4B5563]">
               {Math.round(config.pressureVariation * 100)}%
@@ -791,8 +848,8 @@ export function StylePanel({
             id="slider-pressure"
             type="range"
             min={0}
-            max={1}
-            step={0.02}
+            max={3}
+            step={0.05}
             value={config.pressureVariation}
             onChange={(e) =>
               onUpdateConfig({ pressureVariation: parseFloat(e.target.value) })
@@ -800,7 +857,7 @@ export function StylePanel({
             className="studio-slider"
           />
           <p className="text-[11px] text-[#6B7280]">
-            Slowly changing baseline pressure tendency across words and lines.
+            Controls pressure drift and letter-to-letter pressure variance across words and lines (0–300%).
           </p>
         </div>
 
@@ -906,6 +963,114 @@ export function StylePanel({
           <p className="text-[11px] text-[#6B7280]">
             Sub-pixel outline perturbation keeping fine loops and Arabic ligatures crisp.
           </p>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <label htmlFor="slider-edge-wear" className="font-medium text-[#374151]">
+              Edge Wear
+            </label>
+            <span className="font-mono tabular-nums text-[#4B5563]">
+              {Math.round(config.edgeWear * 100)}%
+            </span>
+          </div>
+          <input
+            id="slider-edge-wear"
+            type="range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={config.edgeWear}
+            onChange={(e) =>
+              onUpdateConfig({ edgeWear: parseFloat(e.target.value) })
+            }
+            className="studio-slider"
+          />
+          <p className="text-[11px] text-[#6B7280]">
+            Subtle uneven edge erosion applied at 3× resolution before downscaling without breaking strokes or removing dots.
+          </p>
+        </div>
+
+        <div className="pt-2 border-t border-[#E5E7EB] space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-[#111827]">Underlines</span>
+            <div className="inline-flex rounded-md border border-[#D1D5DB] overflow-hidden bg-white">
+              <button
+                id="btn-underline-hand"
+                type="button"
+                onClick={() => onUpdateConfig({ underlineRuler: false })}
+                className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                  !config.underlineRuler
+                    ? 'bg-[#1E3A8A] text-white'
+                    : 'text-[#374151] hover:bg-[#F3F4F6]'
+                }`}
+              >
+                Hand-drawn
+              </button>
+              <button
+                id="btn-underline-ruler"
+                type="button"
+                onClick={() => onUpdateConfig({ underlineRuler: true })}
+                className={`px-2.5 py-1 text-[11px] font-medium border-l border-[#D1D5DB] transition-colors cursor-pointer ${
+                  config.underlineRuler
+                    ? 'bg-[#1E3A8A] text-white'
+                    : 'text-[#374151] hover:bg-[#F3F4F6]'
+                }`}
+              >
+                Ruler
+              </button>
+            </div>
+          </div>
+
+          <div className={`space-y-1.5 ${config.underlineRuler ? 'opacity-50' : ''}`}>
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor="slider-underline-wobble" className="font-medium text-[#374151]">
+                Underline Wobble
+              </label>
+              <span className="font-mono tabular-nums text-[#4B5563]">
+                {Math.round(config.underlineWobble * 100)}%
+              </span>
+            </div>
+            <input
+              id="slider-underline-wobble"
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              disabled={config.underlineRuler}
+              value={config.underlineWobble}
+              onChange={(e) =>
+                onUpdateConfig({ underlineWobble: parseFloat(e.target.value) })
+              }
+              className="studio-slider disabled:cursor-not-allowed"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor="slider-underline-offset" className="font-medium text-[#374151]">
+                Underline Offset
+              </label>
+              <span className="font-mono tabular-nums text-[#4B5563]">
+                {Math.round(config.underlineOffset * 100)}%
+              </span>
+            </div>
+            <input
+              id="slider-underline-offset"
+              type="range"
+              min={0.12}
+              max={0.62}
+              step={0.01}
+              value={config.underlineOffset}
+              onChange={(e) =>
+                onUpdateConfig({ underlineOffset: parseFloat(e.target.value) })
+              }
+              className="studio-slider"
+            />
+            <p className="text-[11px] text-[#6B7280]">
+              Distance below baseline as % of font size. Default 42% clears descenders like g, p, and y.
+            </p>
+          </div>
         </div>
 
         <label

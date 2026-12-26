@@ -4,15 +4,18 @@ import type {
   GlyphCategory,
   GlyphManifest,
   GlyphMetrics,
+  GlyphStrokeEdit,
   MetricsOverrides,
   PrecomputedGlyphCenterline,
   ReversedStrokesMap,
+  StrokeEditsMap,
 } from './types';
 import {
   getEffectiveMetrics,
   getFlagLabel,
   isGlyphModified,
   parseImportedGlyphMetrics,
+  sanitizeStrokeEdits,
   VARIANT_BADGE_CLASSES,
 } from './variantPicker';
 import { RuledWordPreview } from './RuledWordPreview';
@@ -26,22 +29,28 @@ interface GlyphTestAppProps {
   imageCache: Map<string, HTMLImageElement>;
   centerlines: Map<string, PrecomputedGlyphCenterline>;
   reversedStrokes: ReversedStrokesMap;
+  strokeEdits: StrokeEditsMap;
   fallbackIds: Set<string>;
   strokeWidth: number;
   strokeToORatio: number;
   smoothing: number;
   pressureStrength: number;
-  taperEnabled: boolean;
+  taperStrength: number;
+  taperLengthPct: number;
   cacheVersion: number;
   onChangeOverrides: (next: MetricsOverrides) => void;
   onToggleFallback: (glyphId: string) => void;
   onSetFallbacks: (ids: string[]) => void;
   onToggleReverseStroke: (glyphId: string, strokeIndex: number) => void;
   onSetReversedStrokes: (map: ReversedStrokesMap) => void;
+  onChangeStrokeEdit: (glyphId: string, next: GlyphStrokeEdit | null) => void;
+  onSetStrokeEdits: (map: StrokeEditsMap) => void;
+  onResetGlyphAll?: (glyphId: string) => void;
   onChangeStrokeWidth: (next: number, ratio: number) => void;
   onChangeSmoothing: (next: number) => void;
   onChangePressureStrength: (next: number) => void;
-  onChangeTaperEnabled: (next: boolean) => void;
+  onChangeTaperStrength: (next: number) => void;
+  onChangeTaperLengthPct: (next: number) => void;
   onNotify?: (message: string) => void;
 }
 
@@ -61,22 +70,28 @@ export function GlyphTestApp({
   imageCache,
   centerlines,
   reversedStrokes,
+  strokeEdits,
   fallbackIds,
   strokeWidth,
   strokeToORatio,
   smoothing,
   pressureStrength,
-  taperEnabled,
+  taperStrength,
+  taperLengthPct,
   cacheVersion,
   onChangeOverrides,
   onToggleFallback,
   onSetFallbacks,
   onToggleReverseStroke,
   onSetReversedStrokes,
+  onChangeStrokeEdit,
+  onSetStrokeEdits,
+  onResetGlyphAll,
   onChangeStrokeWidth,
   onChangeSmoothing,
   onChangePressureStrength,
-  onChangeTaperEnabled,
+  onChangeTaperStrength,
+  onChangeTaperLengthPct,
   onNotify,
 }: GlyphTestAppProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -89,8 +104,10 @@ export function GlyphTestApp({
 
   const modifiedCount = useMemo(() => {
     if (!manifest) return 0;
-    return manifest.glyphs.filter((g) => isGlyphModified(g, overrides)).length;
-  }, [manifest, overrides]);
+    return manifest.glyphs.filter(
+      (g) => isGlyphModified(g, overrides) || Boolean(strokeEdits[g.id])
+    ).length;
+  }, [manifest, overrides, strokeEdits]);
 
   const flaggedGlyphs = useMemo(() => {
     if (!manifest) return [];
@@ -103,10 +120,12 @@ export function GlyphTestApp({
       if (variantFilter !== 'all' && g.variant !== variantFilter) return false;
       if (categoryFilter !== 'all' && g.category !== categoryFilter) return false;
       if (specialFilter === 'flagged' && g.flags.length === 0) return false;
-      if (specialFilter === 'edited' && !isGlyphModified(g, overrides)) return false;
+      if (specialFilter === 'edited' && !isGlyphModified(g, overrides) && !strokeEdits[g.id]) {
+        return false;
+      }
       return true;
     });
-  }, [manifest, variantFilter, categoryFilter, specialFilter, overrides]);
+  }, [manifest, variantFilter, categoryFilter, specialFilter, overrides, strokeEdits]);
 
   const selectedGlyph = useMemo(() => {
     if (!manifest || !selectedId) return null;
@@ -122,18 +141,25 @@ export function GlyphTestApp({
 
   const handleResetGlyph = useCallback(
     (glyphId: string) => {
-      const next = { ...overrides };
-      delete next[glyphId];
-      onChangeOverrides(next);
-      onNotify?.('Reset glyph to default metrics');
+      if (onResetGlyphAll) {
+        onResetGlyphAll(glyphId);
+      } else {
+        const next = { ...overrides };
+        delete next[glyphId];
+        onChangeOverrides(next);
+        onChangeStrokeEdit(glyphId, null);
+      }
+      onNotify?.('Reset glyph to default metrics and strokes');
     },
-    [overrides, onChangeOverrides, onNotify],
+    [onResetGlyphAll, overrides, onChangeOverrides, onChangeStrokeEdit, onNotify],
   );
 
   const handleResetAll = useCallback(() => {
     onChangeOverrides({});
-    onNotify?.('Reset all glyph metrics to repo defaults');
-  }, [onChangeOverrides, onNotify]);
+    onSetStrokeEdits({});
+    onSetReversedStrokes({});
+    onNotify?.('Reset all glyph metrics and stroke edits to repo defaults');
+  }, [onChangeOverrides, onSetStrokeEdits, onSetReversedStrokes, onNotify]);
 
   const buildExportJson = useCallback(() => {
     if (!manifest) return '{}';
@@ -141,13 +167,14 @@ export function GlyphTestApp({
       ...manifest,
       fallbackOriginalIds: Array.from(fallbackIds),
       reversedStrokes,
+      strokeEdits,
       glyphs: manifest.glyphs.map((g) => ({
         ...g,
         ...getEffectiveMetrics(g, overrides),
       })),
     };
     return JSON.stringify(merged, null, 2);
-  }, [manifest, overrides, fallbackIds, reversedStrokes]);
+  }, [manifest, overrides, fallbackIds, reversedStrokes, strokeEdits]);
 
   const handleCopyJson = useCallback(async () => {
     try {
@@ -180,10 +207,12 @@ export function GlyphTestApp({
         const text = await file.text();
         const result = parseImportedGlyphMetrics(text, manifest);
         onChangeOverrides(result.overrides);
+        let importedStrokeEditCount = 0;
         try {
           const parsed = JSON.parse(text) as {
             fallbackOriginalIds?: unknown;
             reversedStrokes?: unknown;
+            strokeEdits?: unknown;
           };
           if (Array.isArray(parsed.fallbackOriginalIds)) {
             onSetFallbacks(
@@ -199,13 +228,18 @@ export function GlyphTestApp({
             }
             onSetReversedStrokes(cleaned);
           }
+          if (parsed.strokeEdits && typeof parsed.strokeEdits === 'object' && !Array.isArray(parsed.strokeEdits)) {
+            const cleanedEdits = sanitizeStrokeEdits(parsed.strokeEdits);
+            importedStrokeEditCount = Object.keys(cleanedEdits).length;
+            onSetStrokeEdits(cleanedEdits);
+          }
         } catch {
           // Ignore optional metadata errors
         }
         onNotify?.(
           `Imported metrics (${result.modifiedCount} glyph${
             result.modifiedCount === 1 ? '' : 's'
-          } differ from default)`,
+          }${importedStrokeEditCount > 0 ? `, ${importedStrokeEditCount} stroke edit${importedStrokeEditCount === 1 ? '' : 's'}` : ''})`,
         );
       } catch (err) {
         onNotify?.(
@@ -213,7 +247,7 @@ export function GlyphTestApp({
         );
       }
     },
-    [manifest, onChangeOverrides, onNotify],
+    [manifest, onChangeOverrides, onSetFallbacks, onSetReversedStrokes, onSetStrokeEdits, onNotify],
   );
 
   const stepSelection = useCallback(
@@ -342,17 +376,20 @@ export function GlyphTestApp({
           imageCache={imageCache}
           centerlines={centerlines}
           reversedStrokes={reversedStrokes}
+          strokeEdits={strokeEdits}
           cacheVersion={cacheVersion}
           strokeWidth={strokeWidth}
           strokeToORatio={strokeToORatio}
           smoothing={smoothing}
           pressureStrength={pressureStrength}
-          taperEnabled={taperEnabled}
+          taperStrength={taperStrength}
+          taperLengthPct={taperLengthPct}
           fallbackIds={fallbackIds}
           onChangeStrokeWidth={onChangeStrokeWidth}
           onChangeSmoothing={onChangeSmoothing}
           onChangePressureStrength={onChangePressureStrength}
-          onChangeTaperEnabled={onChangeTaperEnabled}
+          onChangeTaperStrength={onChangeTaperStrength}
+          onChangeTaperLengthPct={onChangeTaperLengthPct}
           onToggleFallback={onToggleFallback}
           onFallbackAllFlagged={(ids) => {
             onSetFallbacks(Array.from(new Set([...fallbackIds, ...ids])));
@@ -506,7 +543,7 @@ export function GlyphTestApp({
             {filteredGlyphs.map((g) => {
               const sheet = manifest.sheets[g.sheetId];
               const m = getEffectiveMetrics(g, overrides);
-              const edited = isGlyphModified(g, overrides);
+              const edited = isGlyphModified(g, overrides) || Boolean(strokeEdits[g.id]);
               const flagged = g.flags.length > 0;
               const scale = (sheet?.commonScaleFactor ?? 1) * gridBaseScale;
               const scaledW = g.width * scale;
@@ -593,18 +630,23 @@ export function GlyphTestApp({
           imageCache={imageCache}
           centerlines={centerlines}
           reversedStrokes={reversedStrokes}
+          strokeEdits={strokeEdits}
           strokeWidth={strokeWidth}
           smoothing={smoothing}
           pressureStrength={pressureStrength}
-          taperEnabled={taperEnabled}
+          taperStrength={taperStrength}
+          taperLengthPct={taperLengthPct}
           cacheVersion={cacheVersion}
           onChange={(next) => handleUpdateGlyphMetrics(selectedGlyph.id, next)}
           onToggleFallback={() => onToggleFallback(selectedGlyph.id)}
           onToggleReverseStroke={onToggleReverseStroke}
+          onChangeStrokeEdit={onChangeStrokeEdit}
+          onSelectGlyphId={(id) => setSelectedId(id)}
           onReset={() => handleResetGlyph(selectedGlyph.id)}
           onPrev={() => stepSelection(-1)}
           onNext={() => stepSelection(1)}
           onClose={() => setSelectedId(null)}
+          onNotify={onNotify}
         />
       )}
     </div>
