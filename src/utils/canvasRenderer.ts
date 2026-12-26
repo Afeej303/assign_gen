@@ -3212,8 +3212,12 @@ export function applyScannedPostProcess(
   const pageHeight = sourceCanvas.height;
   const rng = createSeededRng(pageSeed + 9973);
   const colorShiftEarly = Math.max(0, Math.min(1, config.scanColorShift ?? 0.26));
+  const scanBrightness = Math.max(-0.3, Math.min(0.1, config.scanBrightness ?? -0.06));
   const needsScanPixelRead =
-    config.scanNoise > 0.01 || config.scanContrast > 0.01 || colorShiftEarly > 0.01;
+    config.scanNoise > 0.01 ||
+    config.scanContrast > 0.01 ||
+    colorShiftEarly > 0.01 ||
+    Math.abs(scanBrightness) > 0.001;
   const out = document.createElement('canvas');
   out.width = pageWidth;
   out.height = pageHeight;
@@ -3279,12 +3283,53 @@ export function applyScannedPostProcess(
     ctx.restore();
   }
 
-  // 3. Deterministic noise (anchored in logical 1240×1754 coords so preview == export),
-  //    subtle scanner color shift (warm/cool sensor cast), and contrast boost
+  // 3. Paper-pivoted contrast (soft toe/shoulder so paper never blows out to white,
+  //    ruled lines stay crisp, and ink keeps tonal variation without crushing to black),
+  //    range-preserving whole-page Scan Brightness, deterministic noise, and sensor cast.
   const colorShift = Math.max(0, Math.min(1, config.scanColorShift ?? 0.26));
-  if (config.scanNoise > 0.01 || config.scanContrast > 0.01 || colorShift > 0.01) {
+  const hasContrast = config.scanContrast > 0.01;
+  const hasBrightness = Math.abs(scanBrightness) > 0.001;
+  if (config.scanNoise > 0.01 || hasContrast || hasBrightness || colorShift > 0.01) {
     const noiseAmp = config.scanNoise * 22;
-    const contrastFactor = 1 + config.scanContrast * 0.52;
+    const contrastStrength = Math.max(0, Math.min(1, config.scanContrast));
+    const contrastK = 1 + contrastStrength * 0.52;
+    const contrastKm1 = contrastK - 1;
+    const highlightBoost = contrastStrength * 0.22;
+
+    const paperRgb = hexToRgb(config.paperColor);
+    const paperPivot = Math.max(
+      32,
+      Math.min(252, 0.299 * paperRgb.r + 0.587 * paperRgb.g + 0.114 * paperRgb.b)
+    );
+    const invPaperPivot = 1 / paperPivot;
+    const highlightHeadroom = Math.max(1, 255 - paperPivot);
+    const invHighlightHeadroom = 1 / highlightHeadroom;
+
+    // Precompute exact 256-entry LUT for contrast + brightness so both preview & export
+    // stay mathematically identical and run fast in horizontal strips.
+    const toneLut = new Float32Array(256);
+    for (let v = 0; v < 256; v++) {
+      let c = v;
+      if (hasContrast) {
+        if (c <= paperPivot) {
+          const t = (paperPivot - c) * invPaperPivot;
+          const curved = (contrastK * t) / (1 + contrastKm1 * t);
+          c = paperPivot * (1 - curved);
+        } else {
+          const s = (c - paperPivot) * invHighlightHeadroom;
+          const shoulder = (s * (1 + highlightBoost)) / (1 + highlightBoost * s);
+          c = paperPivot + highlightHeadroom * (shoulder > 1 ? 1 : shoulder);
+        }
+      }
+      if (scanBrightness < 0) {
+        // Darken proportionally toward 0 — zero highlight or shadow clipping
+        c = c * (1 + scanBrightness);
+      } else if (scanBrightness > 0) {
+        // Brighten proportionally into remaining headroom toward 255 — zero white clipping
+        c = c + (255 - c) * scanBrightness;
+      }
+      toneLut[v] = c;
+    }
 
     // Gentle flatbed RGB sensor cast (deterministic per page seed)
     const castBias = (rng() - 0.5) * 2; // -1 (cool) to +1 (warm), slight warm skew
@@ -3327,19 +3372,9 @@ export function applyScannedPostProcess(
             grain = ((h >>> 0) / 4294967295 - 0.5) * noiseAmp;
           }
 
-          let r = data[px];
-          let g = data[px + 1];
-          let b = data[px + 2];
-
-          if (config.scanContrast > 0.01) {
-            r = (r - 128) * contrastFactor + 128;
-            g = (g - 128) * contrastFactor + 128;
-            b = (b - 128) * contrastFactor + 128;
-          }
-
-          r += grain + rowShiftR;
-          g += grain + rowShiftG;
-          b += grain + rowShiftB;
+          const r = toneLut[data[px]] + grain + rowShiftR;
+          const g = toneLut[data[px + 1]] + grain + rowShiftG;
+          const b = toneLut[data[px + 2]] + grain + rowShiftB;
 
           data[px] = r < 0 ? 0 : r > 255 ? 255 : r;
           data[px + 1] = g < 0 ? 0 : g > 255 ? 255 : g;

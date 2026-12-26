@@ -363,6 +363,16 @@ export function PagePanel({ config, onUpdateConfig }: PagePanelProps) {
               onChange={(v) => onUpdateConfig({ scanContrast: v })}
             />
             <SliderRow
+              id="scan-brightness"
+              label="Scan Brightness"
+              value={config.scanBrightness ?? -0.06}
+              displayValue={`${(config.scanBrightness ?? -0.06) > 0 ? '+' : ''}${Math.round((config.scanBrightness ?? -0.06) * 100)}%`}
+              min={-0.3}
+              max={0.1}
+              step={0.01}
+              onChange={(v) => onUpdateConfig({ scanBrightness: v })}
+            />
+            <SliderRow
               id="scan-rotation"
               label="Whole-Page Scan Tilt"
               value={config.scanRotation}

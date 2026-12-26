@@ -423,6 +423,7 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   scanColorShift: 0.26,
   scanVignette: 0.22,
   scanContrast: 0.7,
+  scanBrightness: -0.06,
   scanRotation: 0.38,
   scanBlur: 0.35,
   pdfJpegQuality: 0.84,
