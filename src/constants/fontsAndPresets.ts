@@ -1,6 +1,18 @@
 import type { FontOption, HandwritingConfig, StylePreset } from '../types/handwriting';
 
+export const MY_HANDWRITING_FONT = 'My Handwriting';
+
 export const ENGLISH_FONTS: FontOption[] = [
+  {
+    name: 'My Handwriting',
+    family: MY_HANDWRITING_FONT,
+    script: 'english',
+    sample: 'satisfaction — your 4 scanned pen variants',
+    scaleAdjustment: 1.0,
+    supportedWeights: [400],
+    strokeClass: 'monoline-fine',
+    vibe: 'Scanned PNG glyphs (Latin only)',
+  },
   // Monoline Fine-Tip Pen Fonts (prioritized for authentic 0.3–0.38 mm ballpoint output)
   {
     name: 'Bad Script',

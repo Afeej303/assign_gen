@@ -1,26 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, Copy, Download, RotateCcw } from 'lucide-react';
-import type { GlyphCategory, GlyphEntry, GlyphManifest, GlyphMetrics, MetricsOverrides } from './types';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, Copy, Download, RotateCcw, Upload } from 'lucide-react';
+import type { GlyphCategory, GlyphManifest, GlyphMetrics, MetricsOverrides } from './types';
 import {
   getEffectiveMetrics,
   getFlagLabel,
   isGlyphModified,
+  parseImportedGlyphMetrics,
   VARIANT_BADGE_CLASSES,
 } from './variantPicker';
 import { RuledWordPreview } from './RuledWordPreview';
 import { GlyphEditorModal } from './GlyphEditorModal';
 
-const STORAGE_KEY = 'glyph_test_metrics_overrides_v1';
-
-function loadStoredOverrides(): MetricsOverrides {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as MetricsOverrides) : {};
-  } catch {
-    return {};
-  }
+interface GlyphTestAppProps {
+  manifest: GlyphManifest | null;
+  error: string | null;
+  overrides: MetricsOverrides;
+  imageCache: Map<string, HTMLImageElement>;
+  cacheVersion: number;
+  onChangeOverrides: (next: MetricsOverrides) => void;
+  onNotify?: (message: string) => void;
 }
 
 const CATEGORIES: Array<{ id: 'all' | GlyphCategory; label: string }> = [
@@ -32,78 +30,22 @@ const CATEGORIES: Array<{ id: 'all' | GlyphCategory; label: string }> = [
   { id: 'sym', label: 'Symbols' },
 ];
 
-export function GlyphTestApp() {
-  const [manifest, setManifest] = useState<GlyphManifest | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [overrides, setOverrides] = useState<MetricsOverrides>(loadStoredOverrides);
+export function GlyphTestApp({
+  manifest,
+  error,
+  overrides,
+  imageCache,
+  cacheVersion,
+  onChangeOverrides,
+  onNotify,
+}: GlyphTestAppProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [variantFilter, setVariantFilter] = useState<'all' | number>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | GlyphCategory>('all');
   const [specialFilter, setSpecialFilter] = useState<'none' | 'flagged' | 'edited'>('none');
   const [trueRelativeScale, setTrueRelativeScale] = useState(true);
   const [copied, setCopied] = useState(false);
-
-  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
-  const [cacheVersion, setCacheVersion] = useState(0);
-
-  // Load manifest JSON
-  useEffect(() => {
-    let active = true;
-    fetch('/glyphs/manifest.json')
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading /glyphs/manifest.json`);
-        return res.json() as Promise<GlyphManifest>;
-      })
-      .then((data) => {
-        if (active) setManifest(data);
-      })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Preload all cut PNGs into HTMLImageElement cache for instant canvas drawing
-  useEffect(() => {
-    if (!manifest) return;
-    let cancelled = false;
-    const cache = imageCacheRef.current;
-    let loadedCount = 0;
-
-    for (const g of manifest.glyphs) {
-      if (cache.has(g.id)) continue;
-      const img = new Image();
-      img.onload = () => {
-        loadedCount++;
-        if (!cancelled && (loadedCount % 24 === 0 || loadedCount === manifest.glyphs.length)) {
-          setCacheVersion((v) => v + 1);
-        }
-      };
-      img.src = g.file;
-      cache.set(g.id, img);
-    }
-
-    // Also bump after brief tick in case images load synchronously
-    const timer = window.setTimeout(() => {
-      if (!cancelled) setCacheVersion((v) => v + 1);
-    }, 300);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [manifest]);
-
-  // Persist overrides to localStorage
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [overrides]);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const modifiedCount = useMemo(() => {
     if (!manifest) return 0;
@@ -131,21 +73,27 @@ export function GlyphTestApp() {
     return manifest.glyphs.find((g) => g.id === selectedId) ?? null;
   }, [manifest, selectedId]);
 
-  const handleUpdateGlyphMetrics = useCallback((glyphId: string, next: GlyphMetrics) => {
-    setOverrides((prev) => ({ ...prev, [glyphId]: next }));
-  }, []);
+  const handleUpdateGlyphMetrics = useCallback(
+    (glyphId: string, next: GlyphMetrics) => {
+      onChangeOverrides({ ...overrides, [glyphId]: next });
+    },
+    [overrides, onChangeOverrides],
+  );
 
-  const handleResetGlyph = useCallback((glyphId: string) => {
-    setOverrides((prev) => {
-      const next = { ...prev };
+  const handleResetGlyph = useCallback(
+    (glyphId: string) => {
+      const next = { ...overrides };
       delete next[glyphId];
-      return next;
-    });
-  }, []);
+      onChangeOverrides(next);
+      onNotify?.('Reset glyph to default metrics');
+    },
+    [overrides, onChangeOverrides, onNotify],
+  );
 
   const handleResetAll = useCallback(() => {
-    setOverrides({});
-  }, []);
+    onChangeOverrides({});
+    onNotify?.('Reset all glyph metrics to repo defaults');
+  }, [onChangeOverrides, onNotify]);
 
   const buildExportJson = useCallback(() => {
     if (!manifest) return '{}';
@@ -163,11 +111,12 @@ export function GlyphTestApp() {
     try {
       await navigator.clipboard.writeText(buildExportJson());
       setCopied(true);
+      onNotify?.('Copied metrics JSON to clipboard');
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard unavailable
+      onNotify?.('Could not access clipboard');
     }
-  }, [buildExportJson]);
+  }, [buildExportJson, onNotify]);
 
   const handleDownloadJson = useCallback(() => {
     const blob = new Blob([buildExportJson()], { type: 'application/json' });
@@ -177,7 +126,31 @@ export function GlyphTestApp() {
     a.download = 'glyph-metrics.json';
     a.click();
     URL.revokeObjectURL(url);
-  }, [buildExportJson]);
+    onNotify?.('Exported glyph-metrics.json');
+  }, [buildExportJson, onNotify]);
+
+  const handleImportFile = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file || !manifest) return;
+      try {
+        const text = await file.text();
+        const result = parseImportedGlyphMetrics(text, manifest);
+        onChangeOverrides(result.overrides);
+        onNotify?.(
+          `Imported metrics (${result.modifiedCount} glyph${
+            result.modifiedCount === 1 ? '' : 's'
+          } differ from default)`,
+        );
+      } catch (err) {
+        onNotify?.(
+          `Import failed: ${err instanceof Error ? err.message : 'Invalid JSON file'}`,
+        );
+      }
+    },
+    [manifest, onChangeOverrides, onNotify],
+  );
 
   const stepSelection = useCallback(
     (delta: number) => {
@@ -202,7 +175,7 @@ export function GlyphTestApp() {
 
   if (!manifest) {
     return (
-      <div className="flex min-h-screen items-center justify-center text-sm text-slate-500">
+      <div className="flex h-full min-h-[280px] items-center justify-center text-sm text-slate-500">
         Loading extracted handwritten glyphs…
       </div>
     );
@@ -212,20 +185,17 @@ export function GlyphTestApp() {
   const gridBaseScale = 0.56;
 
   return (
-    <div className="min-h-screen bg-[#F4F5F7] text-slate-900">
-      {/* Top header */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+    <div className="h-full overflow-y-auto bg-[#F4F5F7] text-slate-900 studio-scroll">
+      {/* Sub-header toolbar */}
+      <div className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-5 py-3">
           <div className="flex flex-wrap items-center gap-3">
             <div>
-              <h1 className="text-lg font-bold tracking-tight text-slate-900">
-                Handwritten Glyph Test
+              <h1 className="text-base font-bold tracking-tight text-slate-900">
+                Glyph Editor
               </h1>
               <p className="text-xs text-slate-500">
-                Standalone cut-PNG test · separate from main renderer ·{' '}
-                <a href="/" className="text-blue-700 underline hover:text-blue-900">
-                  Back to Scripta Studio
-                </a>
+                Edits save automatically in your browser and update &ldquo;My Handwriting&rdquo; immediately
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
@@ -247,11 +217,18 @@ export function GlyphTestApp() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleImportFile(e)}
+              className="hidden"
+            />
             {modifiedCount > 0 && (
               <button
                 type="button"
                 onClick={handleResetAll}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset edits
@@ -259,8 +236,16 @@ export function GlyphTestApp() {
             )}
             <button
               type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Import JSON
+            </button>
+            <button
+              type="button"
               onClick={handleCopyJson}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
               {copied ? 'Copied JSON' : 'Copy JSON'}
@@ -268,21 +253,21 @@ export function GlyphTestApp() {
             <button
               type="button"
               onClick={handleDownloadJson}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
-              Export metrics
+              Export JSON
             </button>
           </div>
         </div>
-      </header>
+      </div>
 
-      <main className="mx-auto max-w-[1440px] space-y-6 px-5 py-6">
+      <div className="mx-auto max-w-[1440px] space-y-6 px-5 py-6">
         {/* 1. Ruled-line "satisfaction" test */}
         <RuledWordPreview
           manifest={manifest}
           overrides={overrides}
-          imageCache={imageCacheRef.current}
+          imageCache={imageCache}
           cacheVersion={cacheVersion}
           onSelectGlyph={(g) => setSelectedId(g.id)}
         />
@@ -293,7 +278,7 @@ export function GlyphTestApp() {
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 text-amber-600" />
               <h2 className="text-base font-semibold text-slate-900">
-                Extraction Audit — Missing, Duplicate, Clipped & Unclear
+                Extraction Audit — Missing, Duplicate, Clipped &amp; Unclear
               </h2>
             </div>
             <div className="flex flex-wrap gap-2 font-mono text-[11px] text-slate-600">
@@ -325,7 +310,7 @@ export function GlyphTestApp() {
                     key={g.id}
                     type="button"
                     onClick={() => setSelectedId(g.id)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2 py-1 text-xs text-slate-800 hover:bg-amber-50"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2 py-1 text-xs text-slate-800 hover:bg-amber-50 cursor-pointer"
                   >
                     <span className="font-mono font-bold">
                       {g.sheetId} {g.char}
@@ -371,7 +356,7 @@ export function GlyphTestApp() {
                   key={String(v)}
                   type="button"
                   onClick={() => setVariantFilter(v)}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
                     variantFilter === v
                       ? 'border-slate-900 bg-slate-900 text-white'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
@@ -386,7 +371,7 @@ export function GlyphTestApp() {
                   key={c.id}
                   type="button"
                   onClick={() => setCategoryFilter(c.id)}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
                     categoryFilter === c.id
                       ? 'border-blue-700 bg-blue-50 text-blue-800'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
@@ -401,7 +386,7 @@ export function GlyphTestApp() {
               <button
                 type="button"
                 onClick={() => setSpecialFilter((f) => (f === 'flagged' ? 'none' : 'flagged'))}
-                className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                className={`rounded-md border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
                   specialFilter === 'flagged'
                     ? 'border-amber-500 bg-amber-50 text-amber-800'
                     : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
@@ -412,7 +397,7 @@ export function GlyphTestApp() {
               <button
                 type="button"
                 onClick={() => setSpecialFilter((f) => (f === 'edited' ? 'none' : 'edited'))}
-                className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                className={`rounded-md border px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
                   specialFilter === 'edited'
                     ? 'border-blue-600 bg-blue-50 text-blue-700'
                     : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
@@ -441,7 +426,7 @@ export function GlyphTestApp() {
                   key={g.id}
                   type="button"
                   onClick={() => setSelectedId(g.id)}
-                  className={`group flex flex-col overflow-hidden rounded-lg border text-left transition hover:shadow-md ${
+                  className={`group flex flex-col overflow-hidden rounded-lg border text-left transition hover:shadow-md cursor-pointer ${
                     edited
                       ? 'border-blue-500 ring-1 ring-blue-200'
                       : flagged
@@ -449,7 +434,6 @@ export function GlyphTestApp() {
                         : 'border-slate-200 hover:border-slate-400'
                   }`}
                 >
-                  {/* Transparent checkerboard preview */}
                   <div className="relative h-[108px] w-full overflow-hidden bg-[conic-gradient(#e2e8f0_90deg,#ffffff_90deg_180deg,#e2e8f0_180deg_270deg,#ffffff_270deg)] bg-[length:12px_12px]">
                     {trueRelativeScale ? (
                       <>
@@ -481,7 +465,6 @@ export function GlyphTestApp() {
                     )}
                   </div>
 
-                  {/* Footer metadata */}
                   <div className="flex items-center justify-between gap-1 border-t border-slate-200 bg-white px-2 py-1">
                     <span className="truncate font-mono text-xs font-bold text-slate-900">
                       {g.char}
@@ -505,7 +488,7 @@ export function GlyphTestApp() {
             </div>
           )}
         </section>
-      </main>
+      </div>
 
       {selectedGlyph && (
         <GlyphEditorModal
@@ -513,7 +496,7 @@ export function GlyphTestApp() {
           manifest={manifest}
           metrics={getEffectiveMetrics(selectedGlyph, overrides)}
           isModified={isGlyphModified(selectedGlyph, overrides)}
-          imageCache={imageCacheRef.current}
+          imageCache={imageCache}
           cacheVersion={cacheVersion}
           onChange={(next) => handleUpdateGlyphMetrics(selectedGlyph.id, next)}
           onReset={() => handleResetGlyph(selectedGlyph.id)}

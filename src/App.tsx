@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileText,
+  Grid3x3,
   ListTree,
   PenTool,
   SlidersHorizontal,
@@ -15,8 +16,15 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_MARKDOWN,
   ENGLISH_FONTS,
+  MY_HANDWRITING_FONT,
   STYLE_PRESETS,
 } from './constants/fontsAndPresets';
+import { GlyphTestApp } from './glyph-test/GlyphTestApp';
+import type { GlyphManifest, LoadedGlyphData, MetricsOverrides } from './glyph-test/types';
+import {
+  loadGlyphOverridesFromStorage,
+  saveGlyphOverridesToStorage,
+} from './glyph-test/variantPicker';
 import type {
   HandwritingConfig,
   InputMode,
@@ -41,6 +49,7 @@ const INSPECTOR_TABS: Array<{
   { id: 'style', label: 'Style', icon: PenTool },
   { id: 'page', label: 'Page', icon: SlidersHorizontal },
   { id: 'lines', label: 'Lines', icon: ListTree },
+  { id: 'glyphs', label: 'Glyph editor', icon: Grid3x3 },
 ];
 
 export default function App() {
@@ -60,10 +69,22 @@ export default function App() {
 
   const [canvases, setCanvases] = useState<HTMLCanvasElement[]>([]);
   const [pagesMeta, setPagesMeta] = useState<RenderedPageMeta[]>([]);
+  const [missingGlyphChars, setMissingGlyphChars] = useState<string[]>([]);
   const [fontsVersion, setFontsVersion] = useState<number>(0);
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Shared scanned PNG glyph library & persisted manual metrics
+  const [glyphManifest, setGlyphManifest] = useState<GlyphManifest | null>(null);
+  const [glyphError, setGlyphError] = useState<string | null>(null);
+  const [glyphOverrides, setGlyphOverrides] = useState<MetricsOverrides>(
+    loadGlyphOverridesFromStorage
+  );
+  const glyphImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const [glyphCacheVersion, setGlyphCacheVersion] = useState<number>(0);
+  const [glyphsReady, setGlyphsReady] = useState<boolean>(false);
+  const glyphLoadStartedRef = useRef<boolean>(false);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -147,12 +168,90 @@ export default function App() {
     config.penProfile,
   ]);
 
+  // Persist glyph editor metric overrides so edits survive reloads
+  useEffect(() => {
+    saveGlyphOverridesToStorage(glyphOverrides);
+  }, [glyphOverrides]);
+
+  const usingMyHandwriting =
+    !config.customEnglishFont && config.englishFont === MY_HANDWRITING_FONT;
+
+  // Load glyph manifest & PNGs on demand (when Glyph editor or My Handwriting is opened)
+  useEffect(() => {
+    if (glyphLoadStartedRef.current) return;
+    if (activeTab !== 'glyphs' && !usingMyHandwriting) return;
+    glyphLoadStartedRef.current = true;
+
+    let cancelled = false;
+    fetch('/glyphs/manifest.json')
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status} loading /glyphs/manifest.json`);
+        return res.json() as Promise<GlyphManifest>;
+      })
+      .then((manifest) => {
+        if (cancelled) return;
+        setGlyphManifest(manifest);
+
+        const cache = glyphImageCacheRef.current;
+        let done = 0;
+        const total = manifest.glyphs.length;
+        const onSettled = () => {
+          done += 1;
+          if (cancelled) return;
+          if (done === total) {
+            setGlyphsReady(true);
+            setGlyphCacheVersion((v) => v + 1);
+          } else if (done % 32 === 0) {
+            setGlyphCacheVersion((v) => v + 1);
+          }
+        };
+
+        for (const g of manifest.glyphs) {
+          if (cache.has(g.id)) {
+            onSettled();
+            continue;
+          }
+          const img = new Image();
+          img.onload = onSettled;
+          img.onerror = onSettled;
+          img.src = g.file;
+          cache.set(g.id, img);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setGlyphError(err instanceof Error ? err.message : String(err));
+          glyphLoadStartedRef.current = false;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, usingMyHandwriting]);
+
+  const glyphData = useMemo<LoadedGlyphData | null>(() => {
+    if (!glyphManifest) return null;
+    return {
+      manifest: glyphManifest,
+      overrides: glyphOverrides,
+      images: glyphImageCacheRef.current,
+      ready: glyphsReady,
+    };
+  }, [glyphManifest, glyphOverrides, glyphsReady]);
+
   // Debounced multi-page canvas rendering at snappy 150 DPI for live interactive preview
   useEffect(() => {
     if (!hasText) {
       setCanvases([]);
       setPagesMeta([]);
+      setMissingGlyphChars([]);
       setIsRendering(false);
+      return;
+    }
+
+    if (usingMyHandwriting && (!glyphData || !glyphData.ready)) {
+      setIsRendering(true);
       return;
     }
 
@@ -161,14 +260,25 @@ export default function App() {
     const handle = window.setTimeout(() => {
       const result = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
         targetDpi: PREVIEW_DPI,
+        glyphData,
       });
       setCanvases(result.canvases);
       setPagesMeta(result.pagesMeta);
+      setMissingGlyphChars(result.missingGlyphChars);
       setIsRendering(false);
     }, delay);
 
     return () => window.clearTimeout(handle);
-  }, [parsedLines, lineOverrides, config, fontsVersion, hasText]);
+  }, [
+    parsedLines,
+    lineOverrides,
+    config,
+    fontsVersion,
+    hasText,
+    usingMyHandwriting,
+    glyphData,
+    glyphCacheVersion,
+  ]);
 
   const handleUpdateConfig = useCallback((patch: Partial<HandwritingConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -319,12 +429,17 @@ export default function App() {
 
   const handleExportPdf = useCallback(() => {
     if (!hasText) return;
+    if (usingMyHandwriting && (!glyphData || !glyphData.ready)) {
+      showToast('Waiting for My Handwriting glyphs to finish loading…');
+      return;
+    }
     setIsExportingPdf(true);
     // Yield a frame so button state updates visibly before crisp 300 DPI render & jsPDF pack
     window.setTimeout(() => {
       try {
         const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
           targetDpi: EXPORT_DPI,
+          glyphData,
         });
         exportPagesToPdf(hiRes.canvases, 'handwritten_assignment.pdf', {
           useScanCompression: config.scanEnabled,
@@ -342,20 +457,25 @@ export default function App() {
         setIsExportingPdf(false);
       }
     }, 30);
-  }, [hasText, parsedLines, lineOverrides, config, showToast]);
+  }, [hasText, usingMyHandwriting, glyphData, parsedLines, lineOverrides, config, showToast]);
 
   const handleDownloadPng = useCallback(
     (pageIndex: number) => {
       if (!hasText) return;
+      if (usingMyHandwriting && (!glyphData || !glyphData.ready)) {
+        showToast('Waiting for My Handwriting glyphs to finish loading…');
+        return;
+      }
       const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
         targetDpi: EXPORT_DPI,
+        glyphData,
       });
       const target = hiRes.canvases[pageIndex];
       if (!target) return;
       exportPageToPng(target, pageIndex + 1);
       showToast(`Saved 300 DPI handwritten_page_${pageIndex + 1}.png`);
     },
-    [hasText, parsedLines, lineOverrides, config, showToast]
+    [hasText, usingMyHandwriting, glyphData, parsedLines, lineOverrides, config, showToast]
   );
 
   return (
@@ -370,45 +490,40 @@ export default function App() {
       />
 
       {/* Mobile Responsive View Switcher (< 1024px) */}
-      <div className="lg:hidden shrink-0 bg-white border-b border-[#E4E6EB] px-4 py-1.5 flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setMobilePane('controls')}
-          className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-            mobilePane === 'controls'
-              ? 'bg-[#1E3A8A] text-white'
-              : 'bg-[#F3F4F6] text-[#374151]'
-          }`}
-        >
-          Editor &amp; Style
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobilePane('preview')}
-          className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer font-mono tabular-nums ${
-            mobilePane === 'preview'
-              ? 'bg-[#1E3A8A] text-white'
-              : 'bg-[#F3F4F6] text-[#374151]'
-          }`}
-        >
-          Preview ({canvases.length})
-        </button>
-      </div>
+      {activeTab !== 'glyphs' && (
+        <div className="lg:hidden shrink-0 bg-white border-b border-[#E4E6EB] px-4 py-1.5 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setMobilePane('controls')}
+            className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+              mobilePane === 'controls'
+                ? 'bg-[#1E3A8A] text-white'
+                : 'bg-[#F3F4F6] text-[#374151]'
+            }`}
+          >
+            Editor &amp; Style
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobilePane('preview')}
+            className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer font-mono tabular-nums ${
+              mobilePane === 'preview'
+                ? 'bg-[#1E3A8A] text-white'
+                : 'bg-[#F3F4F6] text-[#374151]'
+            }`}
+          >
+            Preview ({canvases.length})
+          </button>
+        </div>
+      )}
 
-      {/* Main Split Studio Workspace */}
-      <main className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-        {/* Left Tabbed Inspector Sidebar */}
-        <aside
-          aria-label="Handwriting controls"
-          className={`${
-            mobilePane === 'controls' ? 'flex' : 'hidden'
-          } lg:flex flex-col w-full lg:w-[440px] xl:w-[468px] shrink-0 bg-white border-r border-[#E4E6EB] min-h-0`}
-        >
-          {/* Inspector Tabs */}
+      {/* Main Split Studio Workspace (or full-width Glyph Editor tab) */}
+      {activeTab === 'glyphs' ? (
+        <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
           <div
             role="tablist"
             aria-label="Control categories"
-            className="grid grid-cols-4 border-b border-[#E4E6EB] bg-white shrink-0"
+            className="flex shrink-0 items-center border-b border-[#E4E6EB] bg-white px-2 overflow-x-auto"
           >
             {INSPECTOR_TABS.map((tab) => {
               const Icon = tab.icon;
@@ -420,7 +535,7 @@ export default function App() {
                   type="button"
                   aria-selected={isActive}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`relative flex items-center justify-center gap-1.5 py-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1E3A8A]/40 ${
+                  className={`relative flex items-center justify-center gap-1.5 px-4 py-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1E3A8A]/40 ${
                     isActive
                       ? 'text-[#1E3A8A] font-semibold'
                       : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#F9FAFB]'
@@ -435,77 +550,133 @@ export default function App() {
               );
             })}
           </div>
-
-          {/* Active Tab Panel */}
           <div className="flex-1 min-h-0 overflow-hidden">
-            {activeTab === 'content' && (
-              <ContentPanel
-                markdown={markdown}
-                onChangeMarkdown={setMarkdown}
-                inputMode={inputMode}
-                onChangeInputMode={setInputMode}
-                wordCount={wordCount}
-                lineCount={parsedLines.length}
-                onNotify={showToast}
-              />
-            )}
-
-            {activeTab === 'style' && (
-              <StylePanel
-                config={config}
-                onUpdateConfig={handleUpdateConfig}
-                onUploadCustomFont={handleUploadCustomFont}
-                onClearCustomFont={handleClearCustomFont}
-                onReseed={handleReseed}
-              />
-            )}
-
-            {activeTab === 'page' && (
-              <PagePanel
-                config={config}
-                onUpdateConfig={handleUpdateConfig}
-              />
-            )}
-
-            {activeTab === 'lines' && (
-              <LinesPanel
-                lines={parsedLines}
-                overrides={lineOverrides}
-                selectedLineIndex={selectedLineIndex}
-                config={config}
-                onSelectLine={setSelectedLineIndex}
-                onUpdateLineOverride={handleUpdateLineOverride}
-                onResetLineOverride={handleResetLineOverride}
-                onResetAllOverrides={handleResetAllOverrides}
-                onBatchApply={handleBatchApply}
-                onEditRawLine={handleEditRawLine}
-              />
-            )}
+            <GlyphTestApp
+              manifest={glyphManifest}
+              error={glyphError}
+              overrides={glyphOverrides}
+              imageCache={glyphImageCacheRef.current}
+              cacheVersion={glyphCacheVersion}
+              onChangeOverrides={setGlyphOverrides}
+              onNotify={showToast}
+            />
           </div>
-        </aside>
+        </main>
+      ) : (
+        <main className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+          {/* Left Tabbed Inspector Sidebar */}
+          <aside
+            aria-label="Handwriting controls"
+            className={`${
+              mobilePane === 'controls' ? 'flex' : 'hidden'
+            } lg:flex flex-col w-full lg:w-[468px] xl:w-[492px] shrink-0 bg-white border-r border-[#E4E6EB] min-h-0`}
+          >
+            {/* Inspector Tabs */}
+            <div
+              role="tablist"
+              aria-label="Control categories"
+              className="flex border-b border-[#E4E6EB] bg-white shrink-0 overflow-x-auto"
+            >
+              {INSPECTOR_TABS.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    role="tab"
+                    type="button"
+                    aria-selected={isActive}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`relative flex flex-1 items-center justify-center gap-1 px-2 py-3 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1E3A8A]/40 ${
+                      isActive
+                        ? 'text-[#1E3A8A] font-semibold'
+                        : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#F9FAFB]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{tab.label}</span>
+                    {isActive && (
+                      <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#1E3A8A]" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
 
-        {/* Right Live Multi-Page Canvas Desk */}
-        <div
-          className={`${
-            mobilePane === 'preview' ? 'flex' : 'hidden'
-          } lg:flex flex-1 min-w-0 min-h-0`}
-        >
-          <PreviewDesk
-            canvases={canvases}
-            pagesMeta={pagesMeta}
-            isRendering={isRendering}
-            hasText={hasText}
-            activePresetId={activePresetId}
-            onSelectPreset={handleSelectPreset}
-            onReseed={handleReseed}
-            onDownloadPng={handleDownloadPng}
-            onLoadSample={() => {
-              setMarkdown(DEFAULT_MARKDOWN);
-              showToast('Loaded bilingual sample document');
-            }}
-          />
-        </div>
-      </main>
+            {/* Active Tab Panel */}
+            <div className="flex-1 min-h-0 overflow-hidden">
+              {activeTab === 'content' && (
+                <ContentPanel
+                  markdown={markdown}
+                  onChangeMarkdown={setMarkdown}
+                  inputMode={inputMode}
+                  onChangeInputMode={setInputMode}
+                  wordCount={wordCount}
+                  lineCount={parsedLines.length}
+                  onNotify={showToast}
+                />
+              )}
+
+              {activeTab === 'style' && (
+                <StylePanel
+                  config={config}
+                  onUpdateConfig={handleUpdateConfig}
+                  onUploadCustomFont={handleUploadCustomFont}
+                  onClearCustomFont={handleClearCustomFont}
+                  onReseed={handleReseed}
+                  onOpenGlyphEditor={() => setActiveTab('glyphs')}
+                />
+              )}
+
+              {activeTab === 'page' && (
+                <PagePanel
+                  config={config}
+                  onUpdateConfig={handleUpdateConfig}
+                />
+              )}
+
+              {activeTab === 'lines' && (
+                <LinesPanel
+                  lines={parsedLines}
+                  overrides={lineOverrides}
+                  selectedLineIndex={selectedLineIndex}
+                  config={config}
+                  onSelectLine={setSelectedLineIndex}
+                  onUpdateLineOverride={handleUpdateLineOverride}
+                  onResetLineOverride={handleResetLineOverride}
+                  onResetAllOverrides={handleResetAllOverrides}
+                  onBatchApply={handleBatchApply}
+                  onEditRawLine={handleEditRawLine}
+                />
+              )}
+            </div>
+          </aside>
+
+          {/* Right Live Multi-Page Canvas Desk */}
+          <div
+            className={`${
+              mobilePane === 'preview' ? 'flex' : 'hidden'
+            } lg:flex flex-1 min-w-0 min-h-0`}
+          >
+            <PreviewDesk
+              canvases={canvases}
+              pagesMeta={pagesMeta}
+              missingGlyphChars={missingGlyphChars}
+              glyphsLoading={usingMyHandwriting && (!glyphData || !glyphData.ready)}
+              isRendering={isRendering}
+              hasText={hasText}
+              activePresetId={activePresetId}
+              onSelectPreset={handleSelectPreset}
+              onReseed={handleReseed}
+              onDownloadPng={handleDownloadPng}
+              onLoadSample={() => {
+                setMarkdown(DEFAULT_MARKDOWN);
+                showToast('Loaded bilingual sample document');
+              }}
+            />
+          </div>
+        </main>
+      )}
 
       {/* Non-blocking Toast Notification */}
       {toastMessage && (

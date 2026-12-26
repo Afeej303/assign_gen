@@ -22,7 +22,7 @@ export type FontWeightPreference = 'auto' | 200 | 300 | 400 | 500 | 600;
 
 export type InputMode = 'markdown' | 'rich-paste' | 'docx';
 
-export type InspectorTab = 'content' | 'style' | 'page' | 'lines';
+export type InspectorTab = 'content' | 'style' | 'page' | 'lines' | 'glyphs';
 
 export interface TextRun {
   text: string;

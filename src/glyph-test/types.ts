@@ -40,6 +40,13 @@ export interface GlyphManifest {
 
 export type MetricsOverrides = Record<string, Partial<GlyphMetrics>>;
 
+export interface LoadedGlyphData {
+  manifest: GlyphManifest;
+  overrides: MetricsOverrides;
+  images: Map<string, HTMLImageElement>;
+  ready: boolean;
+}
+
 export interface PlacedGlyphItem {
   kind: 'glyph' | 'space' | 'missing';
   char: string;

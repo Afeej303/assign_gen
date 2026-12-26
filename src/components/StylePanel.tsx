@@ -4,6 +4,7 @@ import {
   ARABIC_FONTS,
   ENGLISH_FONTS,
   INK_SWATCHES,
+  MY_HANDWRITING_FONT,
 } from '../constants/fontsAndPresets';
 import { PEN_PROFILE_LIST } from '../constants/penProfiles';
 import { CURSIVE_CONNECTED_FONTS } from '../utils/canvasRenderer';
@@ -20,6 +21,7 @@ interface StylePanelProps {
   onUploadCustomFont: (script: 'english' | 'arabic', file: File) => Promise<void>;
   onClearCustomFont: (script: 'english' | 'arabic') => void;
   onReseed: () => void;
+  onOpenGlyphEditor?: () => void;
 }
 
 const TOOLS: Array<{ id: WritingTool; label: string; note: string }> = [
@@ -43,6 +45,7 @@ export function StylePanel({
   onUploadCustomFont,
   onClearCustomFont,
   onReseed,
+  onOpenGlyphEditor,
 }: StylePanelProps) {
   const [fontTab, setFontTab] = useState<'english' | 'arabic'>('english');
   const engFontInputRef = useRef<HTMLInputElement | null>(null);
@@ -53,8 +56,11 @@ export function StylePanel({
     fontTab === 'english' ? config.englishFont : config.arabicFont;
   const activeCustomFont =
     fontTab === 'english' ? config.customEnglishFont : config.customArabicFont;
+  const isMyHandwriting =
+    !config.customEnglishFont && config.englishFont === MY_HANDWRITING_FONT;
   const isCursiveEnglish =
     !config.customEnglishFont && CURSIVE_CONNECTED_FONTS.has(config.englishFont);
+  const disableLatinFontFx = isCursiveEnglish || isMyHandwriting;
 
   const handleFontFile = async (
     script: 'english' | 'arabic',
@@ -273,22 +279,45 @@ export function StylePanel({
                   </span>
                   <span className="text-[11px] text-[#6B7280] truncate">{font.vibe}</span>
                 </div>
-                <p
-                  dir={font.script === 'arabic' ? 'rtl' : 'ltr'}
-                  style={{
-                    fontFamily: `"${font.family}", cursive, serif`,
-                    fontWeight: previewWeight,
-                    fontFeatureSettings: '"calt" 1, "salt" 1',
-                    color: config.inkColor,
-                  }}
-                  className="text-[18px] leading-snug truncate"
-                >
-                  {font.sample}
-                </p>
+                {font.family === MY_HANDWRITING_FONT ? (
+                  <p className="text-[12px] leading-snug text-[#262b63] truncate">
+                    Your 4 scanned pen sheets · no warp, texture, or rotation
+                  </p>
+                ) : (
+                  <p
+                    dir={font.script === 'arabic' ? 'rtl' : 'ltr'}
+                    style={{
+                      fontFamily: `"${font.family}", cursive, serif`,
+                      fontWeight: previewWeight,
+                      fontFeatureSettings: '"calt" 1, "salt" 1',
+                      color: config.inkColor,
+                    }}
+                    className="text-[18px] leading-snug truncate"
+                  >
+                    {font.sample}
+                  </p>
+                )}
               </button>
             );
           })}
         </div>
+
+        {isMyHandwriting && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-900">
+            <span>
+              Latin text uses scanned PNG glyphs with real advance widths, no warp/texture/rotation, and original ink color. Arabic stays unchanged.
+            </span>
+            {onOpenGlyphEditor && (
+              <button
+                type="button"
+                onClick={onOpenGlyphEditor}
+                className="shrink-0 rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-50 cursor-pointer"
+              >
+                Edit glyphs
+              </button>
+            )}
+          </div>
+        )}
       </section>
 
       <hr className="border-[#E4E6EB]" />
@@ -561,13 +590,13 @@ export function StylePanel({
 
         <label
           className={`flex items-start gap-2.5 pt-1 ${
-            isCursiveEnglish ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+            disableLatinFontFx ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
           }`}
         >
           <input
             type="checkbox"
-            checked={config.glyphVariantMixing}
-            disabled={isCursiveEnglish}
+            checked={isMyHandwriting ? false : config.glyphVariantMixing}
+            disabled={disableLatinFontFx}
             onChange={(e) =>
               onUpdateConfig({ glyphVariantMixing: e.target.checked })
             }
@@ -576,14 +605,20 @@ export function StylePanel({
           <div>
             <span className="block text-xs font-medium text-[#374151]">
               Multi-Variant Glyph Mixing
-              {isCursiveEnglish && (
+              {isMyHandwriting ? (
+                <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                  (built into My Handwriting)
+                </span>
+              ) : isCursiveEnglish ? (
                 <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
                   (print Latin only)
                 </span>
-              )}
+              ) : null}
             </span>
             <span className="block text-[11px] text-[#6B7280]">
-              {isCursiveEnglish
+              {isMyHandwriting
+                ? 'My Handwriting automatically cycles your 4 scanned variants with no consecutive repeats.'
+                : isCursiveEnglish
                 ? 'Disabled for connected cursive fonts to preserve letter joins.'
                 : 'Subtly alternates monoline companion glyphs on repeated lowercase letters.'}
             </span>
@@ -592,13 +627,13 @@ export function StylePanel({
 
         <label
           className={`flex items-start gap-2.5 pt-1 ${
-            isCursiveEnglish ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+            disableLatinFontFx ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
           }`}
         >
           <input
             type="checkbox"
-            checked={config.latinGlyphWarp}
-            disabled={isCursiveEnglish}
+            checked={isMyHandwriting ? false : config.latinGlyphWarp}
+            disabled={disableLatinFontFx}
             onChange={(e) =>
               onUpdateConfig({ latinGlyphWarp: e.target.checked })
             }
@@ -608,35 +643,48 @@ export function StylePanel({
             <span className="block text-xs font-medium text-[#374151]">
               Per-Glyph Shape Warp
               <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
-                {isCursiveEnglish ? '(print Latin only)' : '(prototype)'}
+                {isMyHandwriting
+                  ? '(off for My Handwriting)'
+                  : isCursiveEnglish
+                  ? '(print Latin only)'
+                  : '(prototype)'}
               </span>
             </span>
             <span className="block text-[11px] text-[#6B7280]">
-              {isCursiveEnglish
+              {isMyHandwriting
+                ? 'Disabled so scanned PNG glyphs stay unwarped and upright.'
+                : isCursiveEnglish
                 ? 'Disabled for connected cursive fonts to preserve letter joins.'
                 : 'Applies smooth slant, taper, and stem-bow variation to each print Latin glyph. Arabic unchanged.'}
             </span>
           </div>
         </label>
 
-        <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
+        <label
+          className={`flex items-start gap-2.5 pt-1 ${
+            isMyHandwriting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+          }`}
+        >
           <input
             type="checkbox"
-            checked={config.latinInkTexture}
+            checked={isMyHandwriting ? false : config.latinInkTexture}
+            disabled={isMyHandwriting}
             onChange={(e) =>
               onUpdateConfig({ latinInkTexture: e.target.checked })
             }
-            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] cursor-pointer"
+            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
           />
           <div>
             <span className="block text-xs font-medium text-[#374151]">
               Ballpoint Ink Texture
               <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
-                (Latin only)
+                {isMyHandwriting ? '(off for My Handwriting)' : '(Latin only)'}
               </span>
             </span>
             <span className="block text-[11px] text-[#6B7280]">
-              Adds fine ballpoint grain and subtle darkness variation inside Latin letter strokes in the chosen ink color. Arabic unchanged.
+              {isMyHandwriting
+                ? 'Disabled so scanned PNG ink stays exactly as scanned.'
+                : 'Adds fine ballpoint grain and subtle darkness variation inside Latin letter strokes in the chosen ink color. Arabic unchanged.'}
             </span>
           </div>
         </label>

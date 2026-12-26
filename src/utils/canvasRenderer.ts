@@ -1,5 +1,13 @@
-import { ARABIC_FONTS, ENGLISH_FONTS } from '../constants/fontsAndPresets';
+import { ARABIC_FONTS, ENGLISH_FONTS, MY_HANDWRITING_FONT } from '../constants/fontsAndPresets';
 import { getPenProfile } from '../constants/penProfiles';
+import {
+  buildVariantMap,
+  createGlyphRng,
+  DEFAULT_GLYPH_SPACE_PX,
+  getEffectiveMetrics,
+  pickNonRepeatingVariant,
+} from '../glyph-test/variantPicker';
+import type { GlyphEntry, GlyphMetrics, LoadedGlyphData, SheetInfo } from '../glyph-test/types';
 import {
   applyBallpointInkTexture,
   applyStrokeAwareInkDeposition,
@@ -205,6 +213,23 @@ interface StyledWordToken {
   underline: boolean;
 }
 
+interface PlacedRenderGlyph {
+  kind: 'glyph' | 'space' | 'missing';
+  char: string;
+  x: number;
+  advance: number;
+  underline: boolean;
+  glyph?: GlyphEntry;
+  sheet?: SheetInfo;
+  metrics?: GlyphMetrics;
+}
+
+interface GlyphVisualLineData {
+  items: PlacedRenderGlyph[];
+  glyphScale: number;
+  bulletIndent: number;
+}
+
 interface WrappedVisualLine {
   sourceIndex: number;
   blockType: BlockType;
@@ -222,6 +247,7 @@ interface WrappedVisualLine {
   inkColor: string;
   measuredWidth: number;
   availableWidth: number;
+  glyphLine?: GlyphVisualLineData;
 }
 
 interface PaginatedPage {
@@ -265,17 +291,280 @@ function mergeWordTokensToRuns(tokens: StyledWordToken[]): TextRun[] {
   return runs;
 }
 
+function isMyHandwritingActive(
+  config: HandwritingConfig,
+  direction: TextDirection
+): boolean {
+  return (
+    direction === 'ltr' &&
+    !config.customEnglishFont &&
+    config.englishFont === MY_HANDWRITING_FONT
+  );
+}
+
+interface GlyphLayoutContext {
+  data: LoadedGlyphData;
+  variantMap: Map<string, GlyphEntry[]>;
+  lastVariantByChar: Map<string, number>;
+  rng: () => number;
+  missingChars: Set<string>;
+}
+
+/**
+ * Wraps Latin lines using the exact real advance widths of the selected non-repeating
+ * scanned glyph PNGs so line breaks match rendered pixel placement identically.
+ */
+function wrapGlyphRunsForLine(
+  line: DocumentLine,
+  override: LineOverride | undefined,
+  config: HandwritingConfig,
+  glyphCtx: GlyphLayoutContext
+): WrappedVisualLine[] {
+  const direction: TextDirection = 'ltr';
+  const fontFamily = MY_HANDWRITING_FONT;
+  const fontMeta = getFontMeta(fontFamily, direction);
+  const headingScale = HEADING_SIZE_SCALES[line.blockType] ?? 1.0;
+  const inlineScale = line.inlineFontScale ?? 1.0;
+  const overrideSizeScale = override?.fontSizeMultiplier ?? 1.0;
+
+  const fontSize = Math.max(
+    12,
+    config.baseFontSize * headingScale * inlineScale * overrideSizeScale
+  );
+  const isHeading = line.blockType.startsWith('h');
+  const blockSpacingMult =
+    line.blockType === 'blank'
+      ? config.blankLineSpacing
+      : isHeading
+      ? config.headingLineSpacing
+      : config.normalLineSpacing;
+  const overrideSpacingMult = override?.lineSpacingMultiplier ?? 1.0;
+  const lineAdvance = Math.max(
+    fontSize * 0.9,
+    config.baseLineSpacing * blockSpacingMult * overrideSpacingMult
+  );
+  const bulletIndent = line.blockType === 'bullet' ? Math.max(34, fontSize * 1.02) : 0;
+  const maxWidth = Math.max(220, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent);
+  const { manifest, overrides } = glyphCtx.data;
+  const glyphScale = (fontSize * 0.72) / manifest.commonCapHeightPx;
+  const baseSpacePx = DEFAULT_GLYPH_SPACE_PX * glyphScale;
+
+  if (line.blockType === 'blank' || line.runs.length === 0) {
+    return [
+      {
+        sourceIndex: line.index,
+        blockType: 'blank',
+        direction,
+        isFirstSubline: true,
+        fontSize,
+        fontFamily,
+        fontMeta,
+        lineAdvance,
+        runs: [],
+        messiness: 0,
+        pressureVariation: 0,
+        inkColor: config.inkColor,
+        measuredWidth: 0,
+        availableWidth: maxWidth,
+      },
+    ];
+  }
+
+  // Group into word / whitespace tokens preserving underline state per character
+  interface CharEntry {
+    char: string;
+    underline: boolean;
+    bold: boolean;
+    italic: boolean;
+  }
+  const tokens: Array<{ isSpace: boolean; chars: CharEntry[] }> = [];
+  for (const run of line.runs) {
+    const parts = run.text.split(/(\s+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      const isSpace = /^\s+$/.test(part);
+      const chars = Array.from(part).map((char) => ({
+        char,
+        underline: run.underline,
+        bold: run.bold,
+        italic: run.italic,
+      }));
+      const prev = tokens[tokens.length - 1];
+      if (prev && prev.isSpace === isSpace) {
+        prev.chars.push(...chars);
+      } else {
+        tokens.push({ isSpace, chars });
+      }
+    }
+  }
+
+  const measureChar = (ch: string): { kind: 'space' | 'glyph' | 'missing'; advance: number; glyph?: GlyphEntry; sheet?: SheetInfo; metrics?: GlyphMetrics } => {
+    if (ch === ' ' || ch === '\t') {
+      return { kind: 'space', advance: ch === '\t' ? baseSpacePx * 2.5 : baseSpacePx };
+    }
+    const picked = pickNonRepeatingVariant(
+      ch,
+      glyphCtx.variantMap,
+      glyphCtx.lastVariantByChar,
+      glyphCtx.rng
+    );
+    if (!picked) {
+      glyphCtx.missingChars.add(ch);
+      return { kind: 'missing', advance: manifest.commonCapHeightPx * 0.45 * glyphScale };
+    }
+    const sheet = manifest.sheets[picked.sheetId];
+    const sheetScale = (sheet?.commonScaleFactor ?? 1) * glyphScale;
+    const metrics = getEffectiveMetrics(picked, overrides);
+    const step = (metrics.leftOffset + metrics.advanceWidth + metrics.rightOffset) * sheetScale;
+    return {
+      kind: 'glyph',
+      advance: Math.max(4 * glyphScale, step),
+      glyph: picked,
+      sheet,
+      metrics,
+    };
+  };
+
+  const wrappedLines: WrappedVisualLine[] = [];
+  let lineItems: PlacedRenderGlyph[] = [];
+  let lineChars: CharEntry[] = [];
+  let cursorX = 0;
+
+  const flushLine = () => {
+    while (lineItems.length > 0 && lineItems[lineItems.length - 1].kind === 'space') {
+      const removed = lineItems.pop()!;
+      lineChars.pop();
+      cursorX -= removed.advance;
+    }
+    if (lineItems.length > 0) {
+      const runs = mergeWordTokensToRuns(
+        lineChars.map((c) => ({
+          text: c.char,
+          bold: c.bold,
+          italic: c.italic,
+          underline: c.underline,
+        }))
+      );
+      wrappedLines.push({
+        sourceIndex: line.index,
+        blockType: line.blockType,
+        direction,
+        isFirstSubline: wrappedLines.length === 0,
+        fontSize,
+        fontFamily,
+        fontMeta,
+        lineAdvance,
+        runs,
+        messiness: 0,
+        pressureVariation: 0,
+        inkColor: config.inkColor,
+        measuredWidth: Math.max(0, cursorX),
+        availableWidth: maxWidth,
+        glyphLine: {
+          items: lineItems,
+          glyphScale,
+          bulletIndent,
+        },
+      });
+    }
+    lineItems = [];
+    lineChars = [];
+    cursorX = 0;
+  };
+
+  for (const token of tokens) {
+    if (token.isSpace && lineItems.length === 0) {
+      continue;
+    }
+
+    const measured = token.chars.map((ce) => ({
+      ce,
+      m: measureChar(ce.char),
+    }));
+    const tokenWidth = measured.reduce((sum, item) => sum + item.m.advance, 0);
+
+    if (!token.isSpace && tokenWidth > maxWidth && lineItems.length === 0) {
+      for (const item of measured) {
+        if (cursorX + item.m.advance > maxWidth && lineItems.length > 0) {
+          flushLine();
+        }
+        lineItems.push({
+          kind: item.m.kind,
+          char: item.ce.char,
+          x: cursorX,
+          advance: item.m.advance,
+          underline: item.ce.underline,
+          glyph: item.m.glyph,
+          sheet: item.m.sheet,
+          metrics: item.m.metrics,
+        });
+        lineChars.push(item.ce);
+        cursorX += item.m.advance;
+      }
+      continue;
+    }
+
+    if (cursorX + tokenWidth > maxWidth && lineItems.length > 0) {
+      flushLine();
+      if (token.isSpace) continue;
+    }
+
+    for (const item of measured) {
+      lineItems.push({
+        kind: item.m.kind,
+        char: item.ce.char,
+        x: cursorX,
+        advance: item.m.advance,
+        underline: item.ce.underline,
+        glyph: item.m.glyph,
+        sheet: item.m.sheet,
+        metrics: item.m.metrics,
+      });
+      lineChars.push(item.ce);
+      cursorX += item.m.advance;
+    }
+  }
+
+  flushLine();
+
+  if (wrappedLines.length === 0) {
+    wrappedLines.push({
+      sourceIndex: line.index,
+      blockType: 'blank',
+      direction,
+      isFirstSubline: true,
+      fontSize,
+      fontFamily,
+      fontMeta,
+      lineAdvance,
+      runs: [],
+      messiness: 0,
+      pressureVariation: 0,
+      inkColor: config.inkColor,
+      measuredWidth: 0,
+      availableWidth: maxWidth,
+    });
+  }
+
+  return wrappedLines;
+}
+
 function wrapRunsForLine(
   ctx: CanvasRenderingContext2D,
   line: DocumentLine,
   override: LineOverride | undefined,
   config: HandwritingConfig,
-  penProfile: PenProfileSpec
+  penProfile: PenProfileSpec,
+  glyphCtx?: GlyphLayoutContext
 ): WrappedVisualLine[] {
   const direction: TextDirection =
     override?.direction && override.direction !== 'auto'
       ? override.direction
       : line.direction;
+
+  if (glyphCtx && isMyHandwritingActive(config, direction)) {
+    return wrapGlyphRunsForLine(line, override, config, glyphCtx);
+  }
 
   const fontFamily = getActiveFontFamily(config, direction);
   const fontMeta = getFontMeta(fontFamily, direction);
@@ -480,6 +769,27 @@ function measureVisualLineVerticalMetrics(
     return { ascent: 0, descent: 0 };
   }
 
+  if (vl.glyphLine) {
+    let maxAsc = 0;
+    let maxDesc = 0;
+    for (const item of vl.glyphLine.items) {
+      if (item.kind === 'glyph' && item.glyph && item.metrics && item.sheet) {
+        const s = item.sheet.commonScaleFactor * vl.glyphLine.glyphScale;
+        const a = Math.max(0, item.metrics.baselineY * s);
+        const d = Math.max(0, (item.glyph.height - item.metrics.baselineY) * s);
+        if (a > maxAsc) maxAsc = a;
+        if (d > maxDesc) maxDesc = d;
+      } else if (item.kind === 'missing') {
+        const a = vl.fontSize * 0.72;
+        if (a > maxAsc) maxAsc = a;
+      }
+    }
+    return {
+      ascent: maxAsc > 0 ? maxAsc : vl.fontSize * 0.72,
+      descent: maxDesc,
+    };
+  }
+
   const isMajorHeading = vl.blockType === 'h1' || vl.blockType === 'h2';
   let maxAscent = 0;
   let maxDescent = 0;
@@ -522,7 +832,8 @@ function paginateLines(
   lines: DocumentLine[],
   overrides: Record<number, LineOverride>,
   config: HandwritingConfig,
-  penProfile: PenProfileSpec
+  penProfile: PenProfileSpec,
+  glyphCtx?: GlyphLayoutContext
 ): PaginatedPage[] {
   const { step, firstBaselineY } = getRuleGrid(config);
   const pages: PaginatedPage[] = [];
@@ -535,7 +846,7 @@ function paginateLines(
 
   for (const line of lines) {
     const override = overrides[line.index];
-    const visualLines = wrapRunsForLine(ctx, line, override, config, penProfile);
+    const visualLines = wrapRunsForLine(ctx, line, override, config, penProfile, glyphCtx);
 
     for (let i = 0; i < visualLines.length; i++) {
       const vl = visualLines[i];
@@ -1918,14 +2229,116 @@ function applyScannedPostProcess(
   return out;
 }
 
+const SCANNED_INK_REFERENCE = '#262b63';
+
+/**
+ * Draws a "My Handwriting" visual line directly from the scanned transparent PNGs
+ * using saved baseline/offsets/advance metrics. Strictly zero warp, zero ink texture,
+ * zero rotation, and ink color kept as scanned. Every baseline sits on `baseY`.
+ */
+function renderMyHandwritingVisualLine(
+  ctx: CanvasRenderingContext2D,
+  vl: WrappedVisualLine,
+  baseY: number,
+  config: HandwritingConfig,
+  glyphData: LoadedGlyphData
+) {
+  const gl = vl.glyphLine;
+  if (!gl) return;
+
+  const startX = config.marginX + gl.bulletIndent;
+
+  if (vl.blockType === 'bullet' && vl.isFirstSubline) {
+    ctx.save();
+    ctx.fillStyle = SCANNED_INK_REFERENCE;
+    ctx.beginPath();
+    ctx.arc(
+      config.marginX + gl.bulletIndent * 0.42,
+      baseY - vl.fontSize * 0.24,
+      Math.max(2.1, vl.fontSize * 0.08),
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+    ctx.restore();
+  }
+
+  let underlineStart: number | null = null;
+  let underlineEnd = 0;
+  const flushUnderline = () => {
+    if (underlineStart === null) return;
+    ctx.save();
+    ctx.strokeStyle = SCANNED_INK_REFERENCE;
+    ctx.lineWidth = Math.max(1.1, vl.fontSize * 0.042);
+    ctx.beginPath();
+    const uy = baseY + Math.max(3, vl.fontSize * 0.14);
+    ctx.moveTo(underlineStart, uy);
+    ctx.lineTo(underlineEnd, uy);
+    ctx.stroke();
+    ctx.restore();
+    underlineStart = null;
+  };
+
+  for (const item of gl.items) {
+    const penX = startX + item.x;
+
+    if (item.underline && item.kind !== 'space') {
+      if (underlineStart === null) underlineStart = penX;
+      underlineEnd = penX + item.advance;
+    } else if (!item.underline) {
+      flushUnderline();
+    } else if (item.underline && underlineStart !== null) {
+      underlineEnd = penX + item.advance;
+    }
+
+    if (item.kind === 'missing') {
+      ctx.save();
+      const boxH = vl.fontSize * 0.68;
+      const boxY = baseY - boxH;
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 2]);
+      ctx.strokeRect(penX + 1, boxY, Math.max(6, item.advance - 2), boxH);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#b45309';
+      ctx.font = `${Math.max(10, vl.fontSize * 0.42).toFixed(1)}px monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(item.char, penX + item.advance * 0.5, boxY + boxH * 0.5);
+      ctx.restore();
+      continue;
+    }
+
+    if (item.kind !== 'glyph' || !item.glyph || !item.metrics || !item.sheet) {
+      continue;
+    }
+
+    const img = glyphData.images.get(item.glyph.id);
+    if (!img || !img.complete || img.naturalWidth === 0) continue;
+
+    const sheetScale = item.sheet.commonScaleFactor * gl.glyphScale;
+    const drawX = penX + item.metrics.leftOffset * sheetScale;
+    const drawY = baseY - item.metrics.baselineY * sheetScale;
+    const drawW = item.glyph.width * sheetScale;
+    const drawH = item.glyph.height * sheetScale;
+
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+  }
+
+  flushUnderline();
+}
+
 export interface RenderOptions {
   /** 150 DPI for fast interactive preview, 300 DPI for print-grade A4 PDF/PNG export */
   targetDpi?: 150 | 300;
+  /** Optional loaded scanned PNG glyphs & saved metrics for "My Handwriting" */
+  glyphData?: LoadedGlyphData | null;
 }
 
 export interface RenderResult {
   canvases: HTMLCanvasElement[];
   pagesMeta: RenderedPageMeta[];
+  missingGlyphChars: string[];
 }
 
 export function renderDocumentToCanvases(
@@ -1946,13 +2359,28 @@ export function renderDocumentToCanvases(
   measureCanvas.height = 10;
   const measureCtx = measureCanvas.getContext('2d');
   if (!measureCtx) {
-    return { canvases: [], pagesMeta: [] };
+    return { canvases: [], pagesMeta: [], missingGlyphChars: [] };
   }
 
-  const paginated = paginateLines(measureCtx, lines, overrides, config, penProfile);
+  const glyphData = options.glyphData ?? null;
+  const glyphCtx: GlyphLayoutContext | undefined =
+    glyphData?.manifest &&
+    !config.customEnglishFont &&
+    config.englishFont === MY_HANDWRITING_FONT
+      ? {
+          data: glyphData,
+          variantMap: buildVariantMap(glyphData.manifest),
+          lastVariantByChar: new Map<string, number>(),
+          rng: createGlyphRng(config.randomSeed * 7919 + 13),
+          missingChars: new Set<string>(),
+        }
+      : undefined;
+
+  const paginated = paginateLines(measureCtx, lines, overrides, config, penProfile, glyphCtx);
 
   // Pass 1: Transparent offscreen ink layer with fine-tip stroke geometry & restrained micro-physics
   const inkLayers: HTMLCanvasElement[] = [];
+  const glyphInkLayers: Array<HTMLCanvasElement | null> = [];
   const lineIndexSets: number[][] = [];
 
   paginated.forEach((page, pageIdx) => {
@@ -1965,9 +2393,21 @@ export function renderDocumentToCanvases(
     inkCtx.scale(renderScale, renderScale);
 
     const lineSet = new Set<number>();
-    const useLatinTexture = config.latinInkTexture && page.hasLtr;
+    const hasGlyphLines = page.lines.some((pl) => Boolean(pl.visualLine.glyphLine));
+    const hasNonGlyphLtr = page.lines.some(
+      (pl) =>
+        pl.visualLine.blockType !== 'blank' &&
+        pl.visualLine.direction !== 'rtl' &&
+        !pl.visualLine.glyphLine
+    );
+    const hasRtlLines = page.lines.some(
+      (pl) => pl.visualLine.blockType !== 'blank' && pl.visualLine.direction === 'rtl'
+    );
+    const useLatinTexture = config.latinInkTexture && hasNonGlyphLtr;
     let latinCanvas: HTMLCanvasElement | null = null;
     let latinCtx: CanvasRenderingContext2D | null = null;
+    let glyphCanvas: HTMLCanvasElement | null = null;
+    let glyphLayerCtx: CanvasRenderingContext2D | null = null;
 
     if (useLatinTexture) {
       latinCanvas = document.createElement('canvas');
@@ -1976,6 +2416,16 @@ export function renderDocumentToCanvases(
       latinCtx = latinCanvas.getContext('2d');
       if (latinCtx) {
         latinCtx.scale(renderScale, renderScale);
+      }
+    }
+
+    if (hasGlyphLines && glyphData) {
+      glyphCanvas = document.createElement('canvas');
+      glyphCanvas.width = pageWidth;
+      glyphCanvas.height = pageHeight;
+      glyphLayerCtx = glyphCanvas.getContext('2d');
+      if (glyphLayerCtx) {
+        glyphLayerCtx.scale(renderScale, renderScale);
       }
     }
 
@@ -1993,6 +2443,8 @@ export function renderDocumentToCanvases(
 
       if (visualLine.direction === 'rtl') {
         renderRtlVisualLine(inkCtx, visualLine, y, config, penProfile, lineSeed, lineRng);
+      } else if (visualLine.glyphLine && glyphLayerCtx && glyphData) {
+        renderMyHandwritingVisualLine(glyphLayerCtx, visualLine, y, config, glyphData);
       } else {
         renderLtrVisualLine(
           latinCtx ?? inkCtx,
@@ -2019,12 +2471,13 @@ export function renderDocumentToCanvases(
       inkCtx.restore();
     }
     if (
-      config.edgeRoughness > 0.01 ||
-      config.pressureVariation > 0.01 ||
-      config.inkFlowVariation > 0.01 ||
-      config.inkAccumulation > 0.01 ||
-      config.terminalVariation > 0.01 ||
-      config.paperGrain > 0.01
+      (hasRtlLines || hasNonGlyphLtr) &&
+      (config.edgeRoughness > 0.01 ||
+        config.pressureVariation > 0.01 ||
+        config.inkFlowVariation > 0.01 ||
+        config.inkAccumulation > 0.01 ||
+        config.terminalVariation > 0.01 ||
+        config.paperGrain > 0.01)
     ) {
       applyStrokeAwareInkDeposition(inkCanvas, {
         edgeRoughness: config.edgeRoughness,
@@ -2041,6 +2494,7 @@ export function renderDocumentToCanvases(
     }
 
     inkLayers.push(inkCanvas);
+    glyphInkLayers.push(glyphCanvas);
     lineIndexSets.push(Array.from(lineSet));
   });
 
@@ -2084,6 +2538,14 @@ export function renderDocumentToCanvases(
       ctx.restore();
     }
 
+    const glyphCanvas = glyphInkLayers[pageIdx];
+    if (glyphCanvas) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.drawImage(glyphCanvas, 0, 0);
+      ctx.restore();
+    }
+
     ctx.save();
     ctx.scale(renderScale, renderScale);
     drawLightingAndSpineShadows(ctx, config, page);
@@ -2102,5 +2564,9 @@ export function renderDocumentToCanvases(
     });
   });
 
-  return { canvases, pagesMeta };
+  const missingGlyphChars = glyphCtx
+    ? Array.from(glyphCtx.missingChars).sort()
+    : [];
+
+  return { canvases, pagesMeta, missingGlyphChars };
 }

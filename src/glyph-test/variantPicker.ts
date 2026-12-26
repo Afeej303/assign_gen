@@ -1,6 +1,37 @@
-import type { GlyphEntry, GlyphManifest, GlyphMetrics, MetricsOverrides, PlacedGlyphItem } from './types';
+import type {
+  GlyphEntry,
+  GlyphManifest,
+  GlyphMetrics,
+  MetricsOverrides,
+  PlacedGlyphItem,
+} from './types';
 
-export function getEffectiveMetrics(glyph: GlyphEntry, overrides: MetricsOverrides): GlyphMetrics {
+export const GLYPH_OVERRIDES_STORAGE_KEY = 'glyph_test_metrics_overrides_v1';
+export const DEFAULT_GLYPH_SPACE_PX = 44;
+
+export function loadGlyphOverridesFromStorage(): MetricsOverrides {
+  try {
+    const raw = localStorage.getItem(GLYPH_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as MetricsOverrides) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveGlyphOverridesToStorage(overrides: MetricsOverrides): void {
+  try {
+    localStorage.setItem(GLYPH_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function getEffectiveMetrics(
+  glyph: GlyphEntry,
+  overrides: MetricsOverrides,
+): GlyphMetrics {
   const ov = overrides[glyph.id];
   return {
     baselineY: ov?.baselineY ?? glyph.baselineY,
@@ -21,7 +52,72 @@ export function isGlyphModified(glyph: GlyphEntry, overrides: MetricsOverrides):
   );
 }
 
-function createRng(seed: number): () => number {
+/**
+ * Parses an imported metrics JSON file. Accepts either:
+ * 1. A full exported manifest (`{ glyphs: [{ id, baselineY, leftOffset, rightOffset, advanceWidth }, ...] }`)
+ * 2. A partial overrides map (`{ [glyphId]: { baselineY, leftOffset, rightOffset, advanceWidth } }`)
+ * Returns overrides relative to the repo default manifest so unchanged glyphs stay clean.
+ */
+export function parseImportedGlyphMetrics(
+  jsonText: string,
+  defaultManifest: GlyphManifest,
+): { overrides: MetricsOverrides; modifiedCount: number } {
+  const parsed: unknown = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('JSON must be an object containing glyph metrics.');
+  }
+
+  const byId = new Map(defaultManifest.glyphs.map((g) => [g.id, g]));
+  const nextOverrides: MetricsOverrides = {};
+
+  const isFiniteNum = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isFinite(v);
+
+  const applyEntry = (id: string, raw: Record<string, unknown>) => {
+    const base = byId.get(id);
+    if (!base) return;
+    const candidate: GlyphMetrics = {
+      baselineY: isFiniteNum(raw.baselineY) ? Math.round(raw.baselineY) : base.baselineY,
+      leftOffset: isFiniteNum(raw.leftOffset) ? Math.round(raw.leftOffset) : base.leftOffset,
+      rightOffset: isFiniteNum(raw.rightOffset) ? Math.round(raw.rightOffset) : base.rightOffset,
+      advanceWidth: isFiniteNum(raw.advanceWidth)
+        ? Math.max(4, Math.round(raw.advanceWidth))
+        : base.advanceWidth,
+    };
+    if (
+      candidate.baselineY !== base.baselineY ||
+      candidate.leftOffset !== base.leftOffset ||
+      candidate.rightOffset !== base.rightOffset ||
+      candidate.advanceWidth !== base.advanceWidth
+    ) {
+      nextOverrides[id] = candidate;
+    }
+  };
+
+  const obj = parsed as Record<string, unknown>;
+  if (Array.isArray(obj.glyphs)) {
+    for (const item of obj.glyphs) {
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string') {
+        applyEntry((item as Record<string, unknown>).id as string, item as Record<string, unknown>);
+      }
+    }
+  } else {
+    let matchedAny = false;
+    for (const [id, value] of Object.entries(obj)) {
+      if (byId.has(id) && value && typeof value === 'object' && !Array.isArray(value)) {
+        matchedAny = true;
+        applyEntry(id, value as Record<string, unknown>);
+      }
+    }
+    if (!matchedAny) {
+      throw new Error('No matching glyph IDs found in this JSON file.');
+    }
+  }
+
+  return { overrides: nextOverrides, modifiedCount: Object.keys(nextOverrides).length };
+}
+
+export function createGlyphRng(seed: number): () => number {
   let s = seed >>> 0;
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;
@@ -48,6 +144,28 @@ export function buildVariantMap(manifest: GlyphManifest): Map<string, GlyphEntry
 }
 
 /**
+ * Picks a glyph variant for a single character while strictly guaranteeing the same variant
+ * is never chosen twice in a row for that character.
+ */
+export function pickNonRepeatingVariant(
+  ch: string,
+  variantMap: Map<string, GlyphEntry[]>,
+  lastVariantByChar: Map<string, number>,
+  rng: () => number,
+): GlyphEntry | null {
+  const candidates = variantMap.get(ch);
+  if (!candidates || candidates.length === 0) return null;
+  const prevVariant = lastVariantByChar.get(ch);
+  const allowed =
+    candidates.length > 1 && prevVariant !== undefined
+      ? candidates.filter((g) => g.variant !== prevVariant)
+      : candidates;
+  const pick = allowed[Math.floor(rng() * allowed.length)] ?? candidates[0];
+  lastVariantByChar.set(ch, pick.variant);
+  return pick;
+}
+
+/**
  * Places characters along a single baseline using one common scale factor per sheet
  * (`sheet.commonScaleFactor * displayScale`), never stretching glyphs to equal height.
  * Strictly guarantees the same variant is never picked twice in a row for a given character.
@@ -61,7 +179,7 @@ export function layoutRuledLine(
   seed: number,
 ): { items: PlacedGlyphItem[]; totalWidth: number } {
   const variantMap = buildVariantMap(manifest);
-  const rng = createRng(seed);
+  const rng = createGlyphRng(seed);
   const lastVariantByChar = new Map<string, number>();
   const items: PlacedGlyphItem[] = [];
   let cursorX = 0;
@@ -74,21 +192,13 @@ export function layoutRuledLine(
       continue;
     }
 
-    const candidates = variantMap.get(ch);
-    if (!candidates || candidates.length === 0) {
+    const pick = pickNonRepeatingVariant(ch, variantMap, lastVariantByChar, rng);
+    if (!pick) {
       const adv = manifest.commonCapHeightPx * 0.45 * displayScale;
       items.push({ kind: 'missing', char: ch, x: cursorX, advance: adv });
       cursorX += adv;
       continue;
     }
-
-    const prevVariant = lastVariantByChar.get(ch);
-    const allowed =
-      candidates.length > 1 && prevVariant !== undefined
-        ? candidates.filter((g) => g.variant !== prevVariant)
-        : candidates;
-    const pick = allowed[Math.floor(rng() * allowed.length)] ?? candidates[0];
-    lastVariantByChar.set(ch, pick.variant);
 
     const sheet = manifest.sheets[pick.sheetId];
     const scale = (sheet?.commonScaleFactor ?? 1) * displayScale;
@@ -137,3 +247,9 @@ export const VARIANT_BADGE_CLASSES: Record<number, string> = {
   3: 'bg-violet-50 text-violet-700 border-violet-200',
   4: 'bg-amber-50 text-amber-800 border-amber-200',
 };
+
+export function formatMissingCharLabel(ch: string): string {
+  const cp = ch.codePointAt(0);
+  const hex = cp !== undefined ? `U+${cp.toString(16).toUpperCase().padStart(4, '0')}` : '';
+  return `${ch} (${hex})`;
+}
