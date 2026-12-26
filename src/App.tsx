@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  FileCheck2,
   FileText,
   Grid3x3,
   ListTree,
@@ -7,6 +8,8 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { ContentPanel } from './components/ContentPanel';
+import { FacingSheetPanel } from './components/FacingSheetPanel';
+import { FacingSheetPreview } from './components/FacingSheetPreview';
 import { LinesPanel } from './components/LinesPanel';
 import { PagePanel } from './components/PagePanel';
 import { PreviewDesk } from './components/PreviewDesk';
@@ -52,12 +55,36 @@ import type {
   SpacingOverrides,
 } from './types/handwriting';
 import {
+  DEFAULT_FACING_SHEET_CONFIG,
+  type FacingSheetConfig,
+  type FacingSheetStyle,
+  type FacingSheetTemplate,
+} from './types/facingSheet';
+import {
   EXPORT_DPI,
   PREVIEW_DPI,
   renderDocumentToCanvases,
 } from './utils/canvasRenderer';
-import { parseMarkdownToLines } from './utils/documentParser';
+import { containsArabic, parseMarkdownToLines } from './utils/documentParser';
 import { exportPageToPng, exportPagesToPdf } from './utils/exportUtils';
+import {
+  fileToDataUrl,
+  loadImageElement,
+  rasterizePdfFirstPage,
+  renderFacingSheetToCanvas,
+  type FacingSheetRenderResult,
+} from './utils/facingSheetRenderer';
+import {
+  clearAllFacingSheetBrowserData,
+  loadFacingSheetConfig,
+  loadFacingSheetTemplates,
+  loadSheetAssetDataUrl,
+  loadSignatureAssetDataUrl,
+  saveFacingSheetConfig,
+  saveFacingSheetTemplates,
+  saveSheetAssetDataUrl,
+  saveSignatureAssetDataUrl,
+} from './utils/facingSheetStorage';
 import {
   cleanSpacingOverrides,
   loadBlockSpacingFromStorage,
@@ -73,6 +100,7 @@ const INSPECTOR_TABS: Array<{
   { id: 'style', label: 'Style', icon: PenTool },
   { id: 'page', label: 'Page', icon: SlidersHorizontal },
   { id: 'lines', label: 'Lines', icon: ListTree },
+  { id: 'facing-sheet', label: 'Facing Sheet', icon: FileCheck2 },
   { id: 'glyphs', label: 'Glyph editor', icon: Grid3x3 },
 ];
 
@@ -100,6 +128,20 @@ export default function App() {
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Facing Sheet (browser-only IndexedDB + localStorage; never committed to repo)
+  const [facingSheetConfig, setFacingSheetConfig] = useState<FacingSheetConfig>(
+    loadFacingSheetConfig
+  );
+  const [facingSheetTemplates, setFacingSheetTemplates] = useState<
+    FacingSheetTemplate[]
+  >(loadFacingSheetTemplates);
+  const [sheetImg, setSheetImg] = useState<HTMLImageElement | null>(null);
+  const [signatureImg, setSignatureImg] = useState<HTMLImageElement | null>(null);
+  const [selectedFsFieldId, setSelectedFsFieldId] = useState<string | null>(null);
+  const [fsPdfPageWarning, setFsPdfPageWarning] = useState<string | null>(null);
+  const [fsPreviewResult, setFsPreviewResult] =
+    useState<FacingSheetRenderResult | null>(null);
 
   // Shared scanned PNG glyph library & persisted manual metrics
   const [glyphManifest, setGlyphManifest] = useState<GlyphManifest | null>(null);
@@ -156,6 +198,18 @@ export default function App() {
   const hasText = useMemo(
     () => parsedLines.some((line) => line.blockType !== 'blank'),
     [parsedLines]
+  );
+
+  const hasArabicContent = useMemo(
+    () =>
+      parsedLines.some(
+        (line) =>
+          line.blockType !== 'blank' &&
+          (line.direction === 'rtl' ||
+            lineOverrides[line.index]?.direction === 'rtl' ||
+            containsArabic(line.rawLine))
+      ),
+    [parsedLines, lineOverrides]
   );
 
   // Ensure active English & Arabic fonts are fully loaded before canvas measurement/drawing
@@ -232,6 +286,45 @@ export default function App() {
     saveBlockSpacingToStorage(blockSpacingOverrides);
   }, [blockSpacingOverrides]);
 
+  useEffect(() => {
+    saveFacingSheetConfig(facingSheetConfig);
+  }, [facingSheetConfig]);
+
+  useEffect(() => {
+    saveFacingSheetTemplates(facingSheetTemplates);
+  }, [facingSheetTemplates]);
+
+  // Hydrate browser-only facing sheet & signature images from IndexedDB on mount
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const [sheetDataUrl, sigDataUrl] = await Promise.all([
+        loadSheetAssetDataUrl(),
+        loadSignatureAssetDataUrl(),
+      ]);
+      if (cancelled) return;
+      if (sheetDataUrl) {
+        try {
+          const img = await loadImageElement(sheetDataUrl);
+          if (!cancelled) setSheetImg(img);
+        } catch {
+          // ignore corrupt cached image
+        }
+      }
+      if (sigDataUrl) {
+        try {
+          const img = await loadImageElement(sigDataUrl);
+          if (!cancelled) setSignatureImg(img);
+        } catch {
+          // ignore corrupt cached image
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleToggleGlyphFallback = useCallback((glyphId: string) => {
     setGlyphFallbackList((prev) =>
       prev.includes(glyphId) ? prev.filter((id) => id !== glyphId) : [...prev, glyphId]
@@ -291,7 +384,7 @@ export default function App() {
   // Load glyph manifest, precomputed centerlines & PNGs on demand
   useEffect(() => {
     if (glyphLoadStartedRef.current) return;
-    if (activeTab !== 'glyphs' && !usingMyHandwriting) return;
+    if (activeTab !== 'glyphs' && activeTab !== 'facing-sheet' && !usingMyHandwriting) return;
     glyphLoadStartedRef.current = true;
 
     let cancelled = false;
@@ -414,6 +507,194 @@ export default function App() {
     glyphData,
     glyphCacheVersion,
   ]);
+
+  // Live Facing Sheet preview render (150 DPI, shares pipeline with 300 DPI export)
+  useEffect(() => {
+    if (activeTab !== 'facing-sheet') return;
+    const handle = window.setTimeout(() => {
+      try {
+        const res = renderFacingSheetToCanvas(
+          facingSheetConfig,
+          sheetImg,
+          signatureImg,
+          glyphData?.ready ? glyphData : null,
+          PREVIEW_DPI
+        );
+        setFsPreviewResult(res);
+      } catch (err) {
+        console.error('Facing sheet render failed:', err);
+        setFsPdfPageWarning(
+          `Preview render error: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }, 35);
+    return () => window.clearTimeout(handle);
+  }, [
+    activeTab,
+    facingSheetConfig,
+    sheetImg,
+    signatureImg,
+    glyphData,
+    glyphCacheVersion,
+  ]);
+
+  const handleUpdateFacingSheetConfig = useCallback(
+    (patch: Partial<FacingSheetConfig>) => {
+      setFacingSheetConfig((prev) => ({ ...prev, ...patch }));
+    },
+    []
+  );
+
+  const handleUpdateFacingSheetStyle = useCallback(
+    (patch: Partial<FacingSheetStyle>) => {
+      setFacingSheetConfig((prev) => ({
+        ...prev,
+        style: { ...prev.style, ...patch },
+      }));
+    },
+    []
+  );
+
+  const handleUploadFacingSheet = useCallback(
+    async (file: File) => {
+      try {
+        const isPdf =
+          file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+        let dataUrl = '';
+        if (isPdf) {
+          const raster = await rasterizePdfFirstPage(file);
+          dataUrl = raster.dataUrl;
+          if (raster.isBlank) {
+            setFsPdfPageWarning(
+              'Page 1 of this PDF rendered blank white. Check that page 1 contains content or export page 1 as PNG/JPG and upload that.'
+            );
+          } else if (raster.pageCount > 1) {
+            setFsPdfPageWarning(
+              `This PDF has ${raster.pageCount} pages. Only page 1 is used as the facing sheet.`
+            );
+          } else {
+            setFsPdfPageWarning(null);
+          }
+        } else {
+          dataUrl = await fileToDataUrl(file);
+          setFsPdfPageWarning(null);
+        }
+        const img = await loadImageElement(dataUrl);
+        await saveSheetAssetDataUrl(dataUrl);
+        setSheetImg(img);
+        setFacingSheetConfig((prev) => ({
+          ...prev,
+          enabled: true,
+          sheetFileName: file.name,
+          sheetIsPdf: isPdf,
+        }));
+        showToast(`Loaded facing sheet: ${file.name}`);
+      } catch (err) {
+        console.error('Facing sheet upload failed:', err);
+        showToast(
+          `Could not read facing sheet: ${err instanceof Error ? err.message : 'use PNG, JPG, or a valid PDF.'}`
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleClearFacingSheet = useCallback(() => {
+    setSheetImg(null);
+    setFsPdfPageWarning(null);
+    void saveSheetAssetDataUrl(null);
+    setFacingSheetConfig((prev) => ({
+      ...prev,
+      sheetFileName: '',
+      sheetIsPdf: false,
+    }));
+    showToast('Removed facing sheet image');
+  }, [showToast]);
+
+  const handleUploadSignature = useCallback(
+    async (file: File) => {
+      try {
+        const dataUrl = await fileToDataUrl(file);
+        const img = await loadImageElement(dataUrl);
+        await saveSignatureAssetDataUrl(dataUrl);
+        setSignatureImg(img);
+        showToast('Signature loaded with white background removed');
+      } catch {
+        showToast('Could not load that signature image.');
+      }
+    },
+    [showToast]
+  );
+
+  const handleClearSignature = useCallback(() => {
+    setSignatureImg(null);
+    void saveSignatureAssetDataUrl(null);
+    showToast('Removed signature');
+  }, [showToast]);
+
+  const handleSaveFacingSheetTemplate = useCallback(
+    (name: string) => {
+      const tpl: FacingSheetTemplate = {
+        id: `tpl_${Date.now()}`,
+        name,
+        createdAt: Date.now(),
+        fields: facingSheetConfig.fields.map((f) => ({
+          id: f.id,
+          label: f.label,
+          xPct: f.xPct,
+          yPct: f.yPct,
+          ...(f.fontSize !== undefined ? { fontSize: f.fontSize } : {}),
+        })),
+        signature: { ...facingSheetConfig.signature },
+      };
+      setFacingSheetTemplates((prev) => [tpl, ...prev]);
+      showToast(`Saved template "${name}" in this browser`);
+    },
+    [facingSheetConfig.fields, facingSheetConfig.signature, showToast]
+  );
+
+  const handleApplyFacingSheetTemplate = useCallback(
+    (templateId: string) => {
+      const tpl = facingSheetTemplates.find((t) => t.id === templateId);
+      if (!tpl) return;
+      setFacingSheetConfig((prev) => {
+        const existingValues = new Map(prev.fields.map((f) => [f.id, f.value]));
+        return {
+          ...prev,
+          fields: tpl.fields.map((tf) => ({
+            id: tf.id,
+            label: tf.label,
+            value: existingValues.get(tf.id) ?? '',
+            xPct: tf.xPct,
+            yPct: tf.yPct,
+            ...(tf.fontSize !== undefined ? { fontSize: tf.fontSize } : {}),
+          })),
+          signature: { ...tpl.signature },
+        };
+      });
+      showToast(`Applied template "${tpl.name}"`);
+    },
+    [facingSheetTemplates, showToast]
+  );
+
+  const handleDeleteFacingSheetTemplate = useCallback(
+    (templateId: string) => {
+      setFacingSheetTemplates((prev) => prev.filter((t) => t.id !== templateId));
+      showToast('Deleted saved template');
+    },
+    [showToast]
+  );
+
+  const handleClearAllFacingSheetData = useCallback(async () => {
+    await clearAllFacingSheetBrowserData();
+    setSheetImg(null);
+    setSignatureImg(null);
+    setFsPdfPageWarning(null);
+    setFacingSheetTemplates([]);
+    setFacingSheetConfig(DEFAULT_FACING_SHEET_CONFIG);
+    setSelectedFsFieldId(null);
+    showToast('Cleared all facing sheet details, images, and templates');
+  }, [showToast]);
 
   const handleUpdateConfig = useCallback((patch: Partial<HandwritingConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -603,8 +884,9 @@ export default function App() {
   }, []);
 
   const handleExportPdf = useCallback(() => {
-    if (!hasText) return;
-    if (usingMyHandwriting && (!glyphData || !glyphData.ready)) {
+    const includeFacingSheet = facingSheetConfig.enabled && Boolean(sheetImg);
+    if (!hasText && !includeFacingSheet) return;
+    if ((usingMyHandwriting || includeFacingSheet) && (!glyphData || !glyphData.ready)) {
       showToast('Waiting for My Handwriting glyphs to finish loading…');
       return;
     }
@@ -612,12 +894,28 @@ export default function App() {
     // Yield a frame so button state updates visibly before crisp 300 DPI render & jsPDF pack
     window.setTimeout(() => {
       try {
-        const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
-          targetDpi: EXPORT_DPI,
-          glyphData,
-          blockSpacingOverrides,
-        });
-        exportPagesToPdf(hiRes.canvases, 'handwritten_assignment.pdf', {
+        const hiRes = hasText
+          ? renderDocumentToCanvases(parsedLines, lineOverrides, config, {
+              targetDpi: EXPORT_DPI,
+              glyphData,
+              blockSpacingOverrides,
+            })
+          : { canvases: [] as HTMLCanvasElement[] };
+
+        const pagesToExport = includeFacingSheet
+          ? [
+              renderFacingSheetToCanvas(
+                facingSheetConfig,
+                sheetImg,
+                signatureImg,
+                glyphData,
+                EXPORT_DPI
+              ).canvas,
+              ...hiRes.canvases,
+            ]
+          : hiRes.canvases;
+
+        exportPagesToPdf(pagesToExport, 'handwritten_assignment.pdf', {
           useScanCompression: config.scanEnabled,
           jpegQuality: config.pdfJpegQuality,
         });
@@ -625,7 +923,7 @@ export default function App() {
           ? `300 DPI scan JPEG (${Math.round(config.pdfJpegQuality * 100)}%)`
           : '300 DPI lossless PNG';
         showToast(
-          `Exported ${hiRes.canvases.length}-page handwritten_assignment.pdf (${modeLabel})`
+          `Exported ${pagesToExport.length}-page handwritten_assignment.pdf (${modeLabel})`
         );
       } catch {
         showToast('PDF export encountered an error. Please try again.');
@@ -636,6 +934,9 @@ export default function App() {
   }, [
     hasText,
     usingMyHandwriting,
+    facingSheetConfig,
+    sheetImg,
+    signatureImg,
     glyphData,
     parsedLines,
     lineOverrides,
@@ -681,7 +982,7 @@ export default function App() {
         onSelectPreset={handleSelectPreset}
         onExportPdf={handleExportPdf}
         isExportingPdf={isExportingPdf}
-        hasPages={canvases.length > 0}
+        hasPages={canvases.length > 0 || (facingSheetConfig.enabled && Boolean(sheetImg))}
       />
 
       {/* Mobile Responsive View Switcher (< 1024px) */}
@@ -848,6 +1149,7 @@ export default function App() {
               {activeTab === 'style' && (
                 <StylePanel
                   config={config}
+                  hasArabic={hasArabicContent}
                   onUpdateConfig={handleUpdateConfig}
                   onUploadCustomFont={handleUploadCustomFont}
                   onClearCustomFont={handleClearCustomFont}
@@ -880,31 +1182,76 @@ export default function App() {
                   onEditRawLine={handleEditRawLine}
                 />
               )}
+
+              {activeTab === 'facing-sheet' && (
+                <FacingSheetPanel
+                  config={facingSheetConfig}
+                  templates={facingSheetTemplates}
+                  hasSheetImage={Boolean(sheetImg)}
+                  hasSignatureImage={Boolean(signatureImg)}
+                  selectedFieldId={selectedFsFieldId}
+                  pdfPageWarning={fsPdfPageWarning}
+                  layerErrors={fsPreviewResult?.layerErrors ?? []}
+                  sheetDimensions={
+                    sheetImg && sheetImg.naturalWidth > 0
+                      ? { width: sheetImg.naturalWidth, height: sheetImg.naturalHeight }
+                      : null
+                  }
+                  missingGlyphChars={fsPreviewResult?.missingGlyphChars ?? []}
+                  overflowingFields={fsPreviewResult?.overflowingFields ?? []}
+                  signatureOverflows={Boolean(fsPreviewResult?.signatureBox?.overflows)}
+                  onSelectField={setSelectedFsFieldId}
+                  onUpdateConfig={handleUpdateFacingSheetConfig}
+                  onUpdateStyle={handleUpdateFacingSheetStyle}
+                  onUploadSheet={handleUploadFacingSheet}
+                  onClearSheet={handleClearFacingSheet}
+                  onUploadSignature={handleUploadSignature}
+                  onClearSignature={handleClearSignature}
+                  onSaveTemplate={handleSaveFacingSheetTemplate}
+                  onApplyTemplate={handleApplyFacingSheetTemplate}
+                  onDeleteTemplate={handleDeleteFacingSheetTemplate}
+                  onClearAllBrowserData={handleClearAllFacingSheetData}
+                />
+              )}
             </div>
           </aside>
 
-          {/* Right Live Multi-Page Canvas Desk */}
+          {/* Right Live Multi-Page Canvas Desk (or Interactive Facing Sheet Preview) */}
           <div
             className={`${
               mobilePane === 'preview' ? 'flex' : 'hidden'
             } lg:flex flex-1 min-w-0 min-h-0`}
           >
-            <PreviewDesk
-              canvases={canvases}
-              pagesMeta={pagesMeta}
-              missingGlyphChars={missingGlyphChars}
-              glyphsLoading={usingMyHandwriting && (!glyphData || !glyphData.ready)}
-              isRendering={isRendering}
-              hasText={hasText}
-              activePresetId={activePresetId}
-              onSelectPreset={handleSelectPreset}
-              onReseed={handleReseed}
-              onDownloadPng={handleDownloadPng}
-              onLoadSample={() => {
-                setMarkdown(DEFAULT_MARKDOWN);
-                showToast('Loaded bilingual sample document');
-              }}
-            />
+            {activeTab === 'facing-sheet' ? (
+              <FacingSheetPreview
+                config={facingSheetConfig}
+                renderResult={fsPreviewResult}
+                hasSheetImage={Boolean(sheetImg)}
+                selectedFieldId={selectedFsFieldId}
+                onSelectField={setSelectedFsFieldId}
+                onUpdateConfig={handleUpdateFacingSheetConfig}
+                onUploadSheetClick={() =>
+                  document.getElementById('input-facing-sheet-file')?.click()
+                }
+              />
+            ) : (
+              <PreviewDesk
+                canvases={canvases}
+                pagesMeta={pagesMeta}
+                missingGlyphChars={missingGlyphChars}
+                glyphsLoading={usingMyHandwriting && (!glyphData || !glyphData.ready)}
+                isRendering={isRendering}
+                hasText={hasText}
+                activePresetId={activePresetId}
+                onSelectPreset={handleSelectPreset}
+                onReseed={handleReseed}
+                onDownloadPng={handleDownloadPng}
+                onLoadSample={() => {
+                  setMarkdown(DEFAULT_MARKDOWN);
+                  showToast('Loaded bilingual sample document');
+                }}
+              />
+            )}
           </div>
         </main>
       )}

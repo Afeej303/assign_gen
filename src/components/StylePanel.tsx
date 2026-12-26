@@ -17,6 +17,7 @@ import type {
 
 interface StylePanelProps {
   config: HandwritingConfig;
+  hasArabic?: boolean;
   onUpdateConfig: (patch: Partial<HandwritingConfig>) => void;
   onUploadCustomFont: (script: 'english' | 'arabic', file: File) => Promise<void>;
   onClearCustomFont: (script: 'english' | 'arabic') => void;
@@ -41,6 +42,7 @@ const WEIGHT_OPTIONS: Array<{ value: FontWeightPreference; label: string }> = [
 
 export function StylePanel({
   config,
+  hasArabic = false,
   onUpdateConfig,
   onUploadCustomFont,
   onClearCustomFont,
@@ -60,7 +62,7 @@ export function StylePanel({
     !config.customEnglishFont && config.englishFont === MY_HANDWRITING_FONT;
   const isCursiveEnglish =
     !config.customEnglishFont && CURSIVE_CONNECTED_FONTS.has(config.englishFont);
-  const disableLatinFontFx = isCursiveEnglish || isMyHandwriting;
+  const showFontOnlyControls = !isMyHandwriting || hasArabic;
 
   const handleFontFile = async (
     script: 'english' | 'arabic',
@@ -84,62 +86,68 @@ export function StylePanel({
 
   return (
     <div className="p-4 space-y-6 overflow-y-auto h-full studio-scroll">
-      {/* Physical Pen Tip Profile (0.3 mm / 0.5 mm / 0.7 mm) */}
+      {/* Physical Pen Tip Profile (0.3 mm / 0.5 mm / 0.7 mm) & Ink Density */}
       <section className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[#111827]">Pen Tip Profile</h2>
-          <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
-            Physical Width
-          </span>
-        </div>
+        {showFontOnlyControls && (
+          <>
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#111827]">Pen Tip Profile</h2>
+              <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                Physical Width
+              </span>
+            </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
-          {PEN_PROFILE_LIST.map((profile) => {
-            const active = config.penProfile === profile.id;
-            return (
-              <button
-                key={profile.id}
-                type="button"
-                onClick={() => handleSelectPenProfile(profile.id)}
-                title={profile.description}
-                className={`text-left p-2.5 rounded-lg border transition-all cursor-pointer ${
-                  active
-                    ? 'border-[#1E3A8A] bg-[#1E3A8A]/[0.05]'
-                    : 'border-[#E4E6EB] bg-white hover:border-[#9CA3AF]'
-                }`}
-              >
-                <div className="text-xs font-semibold text-[#111827] leading-tight">
-                  {profile.name}
-                </div>
-                <div className="text-[11px] font-mono tabular-nums text-[#1E3A8A] mt-0.5">
-                  {profile.nominalWidthLabel}
-                </div>
-              </button>
-            );
-          })}
-        </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {PEN_PROFILE_LIST.map((profile) => {
+                const active = config.penProfile === profile.id;
+                return (
+                  <button
+                    key={profile.id}
+                    type="button"
+                    onClick={() => handleSelectPenProfile(profile.id)}
+                    title={profile.description}
+                    className={`text-left p-2.5 rounded-lg border transition-all cursor-pointer ${
+                      active
+                        ? 'border-[#1E3A8A] bg-[#1E3A8A]/[0.05]'
+                        : 'border-[#E4E6EB] bg-white hover:border-[#9CA3AF]'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-[#111827] leading-tight">
+                      {profile.name}
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-[#1E3A8A] mt-0.5">
+                      {profile.nominalWidthLabel}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
 
         {/* Separated Font Weight & Ink Density */}
-        <div className="grid grid-cols-1 gap-3 pt-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#374151]">Font Weight</span>
-            <div className="flex items-center gap-0.5 p-0.5 bg-[#F3F4F6] rounded-md">
-              {WEIGHT_OPTIONS.map((opt) => (
-                <button
-                  key={String(opt.value)}
-                  type="button"
-                  onClick={() => onUpdateConfig({ fontWeight: opt.value })}
-                  className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded transition-colors cursor-pointer ${
-                    config.fontWeight === opt.value
-                      ? 'bg-white text-[#111827] shadow-xs font-medium'
-                      : 'text-[#4B5563] hover:text-[#111827]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+        <div className={`grid grid-cols-1 gap-3 ${showFontOnlyControls ? 'pt-1' : ''}`}>
+          {showFontOnlyControls && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[#374151]">Font Weight</span>
+              <div className="flex items-center gap-0.5 p-0.5 bg-[#F3F4F6] rounded-md">
+                {WEIGHT_OPTIONS.map((opt) => (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    onClick={() => onUpdateConfig({ fontWeight: opt.value })}
+                    className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded transition-colors cursor-pointer ${
+                      config.fontWeight === opt.value
+                        ? 'bg-white text-[#111827] shadow-xs font-medium'
+                        : 'text-[#4B5563] hover:text-[#111827]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
@@ -457,6 +465,57 @@ export function StylePanel({
             <div className="grid grid-cols-2 gap-3 pt-0.5">
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="slider-mh-line-slope" className="font-medium text-slate-800">
+                    Line Slope
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-700">
+                    {Math.round((config.myHandwritingLineSlope ?? 0.15) * 100)}%
+                  </span>
+                </div>
+                <input
+                  id="slider-mh-line-slope"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={config.myHandwritingLineSlope ?? 0.15}
+                  onChange={(e) =>
+                    onUpdateConfig({ myHandwritingLineSlope: parseFloat(e.target.value) })
+                  }
+                  className="studio-slider"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="slider-mh-line-wave" className="font-medium text-slate-800">
+                    Line Wave
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-700">
+                    {Math.round((config.myHandwritingLineWave ?? 0.15) * 100)}%
+                  </span>
+                </div>
+                <input
+                  id="slider-mh-line-wave"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={config.myHandwritingLineWave ?? 0.15}
+                  onChange={(e) =>
+                    onUpdateConfig({ myHandwritingLineWave: parseFloat(e.target.value) })
+                  }
+                  className="studio-slider"
+                />
+              </div>
+            </div>
+            <p className="text-[10px] text-slate-600">
+              Per-line seeded slope and slow wave (0% = off). Letters and underlines follow the curve smoothly without colliding with neighbouring lines.
+            </p>
+
+            <div className="grid grid-cols-2 gap-3 pt-0.5">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
                   <label htmlFor="slider-mh-taper-strength" className="font-medium text-slate-800">
                     Taper Strength
                   </label>
@@ -699,32 +758,34 @@ export function StylePanel({
 
       <hr className="border-[#E4E6EB]" />
 
-      {/* Ink Medium & Color */}
-      <section className="space-y-3">
-        <h2 className="text-sm font-semibold text-[#111827]">Ink Medium</h2>
-        <div className="grid grid-cols-2 gap-2">
-          {TOOLS.map((tool) => {
-            const active = config.tool === tool.id;
-            return (
-              <button
-                key={tool.id}
-                type="button"
-                onClick={() => onUpdateConfig({ tool: tool.id })}
-                className={`text-left p-2.5 rounded-lg border transition-all cursor-pointer ${
-                  active
-                    ? 'border-[#1E3A8A] bg-[#1E3A8A]/[0.04]'
-                    : 'border-[#E4E6EB] bg-white hover:border-[#9CA3AF]'
-                }`}
-              >
-                <div className="text-xs font-semibold text-[#111827]">{tool.label}</div>
-                <div className="text-[11px] text-[#6B7280] mt-0.5 leading-snug">
-                  {tool.note}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
+      {/* Ink Medium (hidden for pure My Handwriting since glyphs do not use it) */}
+      {showFontOnlyControls && (
+        <section className="space-y-3">
+          <h2 className="text-sm font-semibold text-[#111827]">Ink Medium</h2>
+          <div className="grid grid-cols-2 gap-2">
+            {TOOLS.map((tool) => {
+              const active = config.tool === tool.id;
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => onUpdateConfig({ tool: tool.id })}
+                  className={`text-left p-2.5 rounded-lg border transition-all cursor-pointer ${
+                    active
+                      ? 'border-[#1E3A8A] bg-[#1E3A8A]/[0.04]'
+                      : 'border-[#E4E6EB] bg-white hover:border-[#9CA3AF]'
+                  }`}
+                >
+                  <div className="text-xs font-semibold text-[#111827]">{tool.label}</div>
+                  <div className="text-[11px] text-[#6B7280] mt-0.5 leading-snug">
+                    {tool.note}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Ink Color */}
       <section className="space-y-2.5">
@@ -835,135 +896,141 @@ export function StylePanel({
           </p>
         </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label htmlFor="slider-pressure" className="font-medium text-[#374151]">
-              Pen Pressure Drift &amp; Variance
-            </label>
-            <span className="font-mono tabular-nums text-[#4B5563]">
-              {Math.round(config.pressureVariation * 100)}%
-            </span>
+        {!isMyHandwriting && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor="slider-pressure" className="font-medium text-[#374151]">
+                Pen Pressure Drift &amp; Variance
+              </label>
+              <span className="font-mono tabular-nums text-[#4B5563]">
+                {Math.round(config.pressureVariation * 100)}%
+              </span>
+            </div>
+            <input
+              id="slider-pressure"
+              type="range"
+              min={0}
+              max={3}
+              step={0.05}
+              value={config.pressureVariation}
+              onChange={(e) =>
+                onUpdateConfig({ pressureVariation: parseFloat(e.target.value) })
+              }
+              className="studio-slider"
+            />
+            <p className="text-[11px] text-[#6B7280]">
+              Controls pressure drift and letter-to-letter pressure variance across words and lines (0–300%).
+            </p>
           </div>
-          <input
-            id="slider-pressure"
-            type="range"
-            min={0}
-            max={3}
-            step={0.05}
-            value={config.pressureVariation}
-            onChange={(e) =>
-              onUpdateConfig({ pressureVariation: parseFloat(e.target.value) })
-            }
-            className="studio-slider"
-          />
-          <p className="text-[11px] text-[#6B7280]">
-            Controls pressure drift and letter-to-letter pressure variance across words and lines (0–300%).
-          </p>
-        </div>
+        )}
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label htmlFor="slider-ink-flow" className="font-medium text-[#374151]">
-              Subtle Within-Stroke Flow
-            </label>
-            <span className="font-mono tabular-nums text-[#4B5563]">
-              {Math.round(config.inkFlowVariation * 100)}%
-            </span>
-          </div>
-          <input
-            id="slider-ink-flow"
-            type="range"
-            min={0}
-            max={1}
-            step={0.02}
-            value={config.inkFlowVariation}
-            onChange={(e) =>
-              onUpdateConfig({ inkFlowVariation: parseFloat(e.target.value) })
-            }
-            className="studio-slider"
-          />
-          <p className="text-[11px] text-[#6B7280]">
-            Restrained secondary tonal smoothness inside continuous strokes without speckles.
-          </p>
-        </div>
+        {showFontOnlyControls && (
+          <>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="slider-ink-flow" className="font-medium text-[#374151]">
+                  Subtle Within-Stroke Flow
+                </label>
+                <span className="font-mono tabular-nums text-[#4B5563]">
+                  {Math.round(config.inkFlowVariation * 100)}%
+                </span>
+              </div>
+              <input
+                id="slider-ink-flow"
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={config.inkFlowVariation}
+                onChange={(e) =>
+                  onUpdateConfig({ inkFlowVariation: parseFloat(e.target.value) })
+                }
+                className="studio-slider"
+              />
+              <p className="text-[11px] text-[#6B7280]">
+                Restrained secondary tonal smoothness inside continuous strokes without speckles.
+              </p>
+            </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label htmlFor="slider-ink-accumulation" className="font-medium text-[#374151]">
-              Junction Ink Accumulation
-            </label>
-            <span className="font-mono tabular-nums text-[#4B5563]">
-              {Math.round(config.inkAccumulation * 100)}%
-            </span>
-          </div>
-          <input
-            id="slider-ink-accumulation"
-            type="range"
-            min={0}
-            max={1}
-            step={0.02}
-            value={config.inkAccumulation}
-            onChange={(e) =>
-              onUpdateConfig({ inkAccumulation: parseFloat(e.target.value) })
-            }
-            className="studio-slider"
-          />
-          <p className="text-[11px] text-[#6B7280]">
-            Geometry-aware Beer-Lambert darkening at stroke crossings, tight bends, and connected joins.
-          </p>
-        </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="slider-ink-accumulation" className="font-medium text-[#374151]">
+                  Junction Ink Accumulation
+                </label>
+                <span className="font-mono tabular-nums text-[#4B5563]">
+                  {Math.round(config.inkAccumulation * 100)}%
+                </span>
+              </div>
+              <input
+                id="slider-ink-accumulation"
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={config.inkAccumulation}
+                onChange={(e) =>
+                  onUpdateConfig({ inkAccumulation: parseFloat(e.target.value) })
+                }
+                className="studio-slider"
+              />
+              <p className="text-[11px] text-[#6B7280]">
+                Geometry-aware Beer-Lambert darkening at stroke crossings, tight bends, and connected joins.
+              </p>
+            </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label htmlFor="slider-terminal-variation" className="font-medium text-[#374151]">
-              Stroke Ending Variation
-            </label>
-            <span className="font-mono tabular-nums text-[#4B5563]">
-              {Math.round(config.terminalVariation * 100)}%
-            </span>
-          </div>
-          <input
-            id="slider-terminal-variation"
-            type="range"
-            min={0}
-            max={1}
-            step={0.02}
-            value={config.terminalVariation}
-            onChange={(e) =>
-              onUpdateConfig({ terminalVariation: parseFloat(e.target.value) })
-            }
-            className="studio-slider"
-          />
-          <p className="text-[11px] text-[#6B7280]">
-            Subtle pen-down contact richness and pen-lift easing at open stroke beginnings and endings.
-          </p>
-        </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="slider-terminal-variation" className="font-medium text-[#374151]">
+                  Stroke Ending Variation
+                </label>
+                <span className="font-mono tabular-nums text-[#4B5563]">
+                  {Math.round(config.terminalVariation * 100)}%
+                </span>
+              </div>
+              <input
+                id="slider-terminal-variation"
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={config.terminalVariation}
+                onChange={(e) =>
+                  onUpdateConfig({ terminalVariation: parseFloat(e.target.value) })
+                }
+                className="studio-slider"
+              />
+              <p className="text-[11px] text-[#6B7280]">
+                Subtle pen-down contact richness and pen-lift easing at open stroke beginnings and endings.
+              </p>
+            </div>
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label htmlFor="slider-roughness" className="font-medium text-[#374151]">
-              Micro Edge Irregularity
-            </label>
-            <span className="font-mono tabular-nums text-[#4B5563]">
-              {Math.round(config.edgeRoughness * 100)}%
-            </span>
-          </div>
-          <input
-            id="slider-roughness"
-            type="range"
-            min={0}
-            max={1}
-            step={0.02}
-            value={config.edgeRoughness}
-            onChange={(e) =>
-              onUpdateConfig({ edgeRoughness: parseFloat(e.target.value) })
-            }
-            className="studio-slider"
-          />
-          <p className="text-[11px] text-[#6B7280]">
-            Sub-pixel outline perturbation keeping fine loops and Arabic ligatures crisp.
-          </p>
-        </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="slider-roughness" className="font-medium text-[#374151]">
+                  Micro Edge Irregularity
+                </label>
+                <span className="font-mono tabular-nums text-[#4B5563]">
+                  {Math.round(config.edgeRoughness * 100)}%
+                </span>
+              </div>
+              <input
+                id="slider-roughness"
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={config.edgeRoughness}
+                onChange={(e) =>
+                  onUpdateConfig({ edgeRoughness: parseFloat(e.target.value) })
+                }
+                className="studio-slider"
+              />
+              <p className="text-[11px] text-[#6B7280]">
+                Sub-pixel outline perturbation keeping fine loops and Arabic ligatures crisp.
+              </p>
+            </div>
+          </>
+        )}
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
@@ -979,7 +1046,7 @@ export function StylePanel({
             type="range"
             min={0}
             max={1}
-            step={0.02}
+            step={0.01}
             value={config.edgeWear}
             onChange={(e) =>
               onUpdateConfig({ edgeWear: parseFloat(e.target.value) })
@@ -1073,106 +1140,91 @@ export function StylePanel({
           </div>
         </div>
 
-        <label
-          className={`flex items-start gap-2.5 pt-1 ${
-            disableLatinFontFx ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
-          }`}
-        >
-          <input
-            type="checkbox"
-            checked={isMyHandwriting ? false : config.glyphVariantMixing}
-            disabled={disableLatinFontFx}
-            onChange={(e) =>
-              onUpdateConfig({ glyphVariantMixing: e.target.checked })
-            }
-            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
-          />
-          <div>
-            <span className="block text-xs font-medium text-[#374151]">
-              Multi-Variant Glyph Mixing
-              {isMyHandwriting ? (
-                <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
-                  (built into My Handwriting)
+        {!isMyHandwriting && (
+          <>
+            <label
+              className={`flex items-start gap-2.5 pt-1 ${
+                isCursiveEnglish ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={config.glyphVariantMixing}
+                disabled={isCursiveEnglish}
+                onChange={(e) =>
+                  onUpdateConfig({ glyphVariantMixing: e.target.checked })
+                }
+                className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
+              />
+              <div>
+                <span className="block text-xs font-medium text-[#374151]">
+                  Multi-Variant Glyph Mixing
+                  {isCursiveEnglish ? (
+                    <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                      (print Latin only)
+                    </span>
+                  ) : null}
                 </span>
-              ) : isCursiveEnglish ? (
-                <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
-                  (print Latin only)
+                <span className="block text-[11px] text-[#6B7280]">
+                  {isCursiveEnglish
+                    ? 'Disabled for connected cursive fonts to preserve letter joins.'
+                    : 'Subtly alternates monoline companion glyphs on repeated lowercase letters.'}
                 </span>
-              ) : null}
-            </span>
-            <span className="block text-[11px] text-[#6B7280]">
-              {isMyHandwriting
-                ? 'My Handwriting automatically cycles your 4 scanned variants with no consecutive repeats.'
-                : isCursiveEnglish
-                ? 'Disabled for connected cursive fonts to preserve letter joins.'
-                : 'Subtly alternates monoline companion glyphs on repeated lowercase letters.'}
-            </span>
-          </div>
-        </label>
+              </div>
+            </label>
 
-        <label
-          className={`flex items-start gap-2.5 pt-1 ${
-            disableLatinFontFx ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
-          }`}
-        >
-          <input
-            type="checkbox"
-            checked={isMyHandwriting ? false : config.latinGlyphWarp}
-            disabled={disableLatinFontFx}
-            onChange={(e) =>
-              onUpdateConfig({ latinGlyphWarp: e.target.checked })
-            }
-            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
-          />
-          <div>
-            <span className="block text-xs font-medium text-[#374151]">
-              Per-Glyph Shape Warp
-              <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
-                {isMyHandwriting
-                  ? '(off for My Handwriting)'
-                  : isCursiveEnglish
-                  ? '(print Latin only)'
-                  : '(prototype)'}
-              </span>
-            </span>
-            <span className="block text-[11px] text-[#6B7280]">
-              {isMyHandwriting
-                ? 'Disabled so scanned PNG glyphs stay unwarped and upright.'
-                : isCursiveEnglish
-                ? 'Disabled for connected cursive fonts to preserve letter joins.'
-                : 'Applies smooth slant, taper, and stem-bow variation to each print Latin glyph. Arabic unchanged.'}
-            </span>
-          </div>
-        </label>
+            <label
+              className={`flex items-start gap-2.5 pt-1 ${
+                isCursiveEnglish ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={config.latinGlyphWarp}
+                disabled={isCursiveEnglish}
+                onChange={(e) =>
+                  onUpdateConfig({ latinGlyphWarp: e.target.checked })
+                }
+                className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
+              />
+              <div>
+                <span className="block text-xs font-medium text-[#374151]">
+                  Per-Glyph Shape Warp
+                  <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                    {isCursiveEnglish ? '(print Latin only)' : '(prototype)'}
+                  </span>
+                </span>
+                <span className="block text-[11px] text-[#6B7280]">
+                  {isCursiveEnglish
+                    ? 'Disabled for connected cursive fonts to preserve letter joins.'
+                    : 'Applies smooth slant, taper, and stem-bow variation to each print Latin glyph. Arabic unchanged.'}
+                </span>
+              </div>
+            </label>
 
-        <label
-          className={`flex items-start gap-2.5 pt-1 ${
-            isMyHandwriting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
-          }`}
-        >
-          <input
-            type="checkbox"
-            checked={isMyHandwriting ? false : config.latinInkTexture}
-            disabled={isMyHandwriting}
-            onChange={(e) =>
-              onUpdateConfig({ latinInkTexture: e.target.checked })
-            }
-            className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] disabled:cursor-not-allowed cursor-pointer"
-          />
-          <div>
-            <span className="block text-xs font-medium text-[#374151]">
-              Ballpoint Ink Texture
-              <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
-                {isMyHandwriting ? '(off for My Handwriting)' : '(Latin only)'}
-              </span>
-            </span>
-            <span className="block text-[11px] text-[#6B7280]">
-              {isMyHandwriting
-                ? 'Disabled — My Handwriting uses its own subtle smooth intra-stroke variation.'
-                : 'Adds fine ballpoint grain and subtle darkness variation inside Latin letter strokes in the chosen ink color. Arabic unchanged.'}
-            </span>
-          </div>
-        </label>
+            <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.latinInkTexture}
+                onChange={(e) =>
+                  onUpdateConfig({ latinInkTexture: e.target.checked })
+                }
+                className="mt-0.5 w-4 h-4 rounded accent-[#1E3A8A] cursor-pointer"
+              />
+              <div>
+                <span className="block text-xs font-medium text-[#374151]">
+                  Ballpoint Ink Texture
+                  <span className="ml-1.5 text-[10px] font-normal text-[#6B7280]">
+                    (Latin only)
+                  </span>
+                </span>
+                <span className="block text-[11px] text-[#6B7280]">
+                  Adds fine ballpoint grain and subtle darkness variation inside Latin letter strokes in the chosen ink color. Arabic unchanged.
+                </span>
+              </div>
+            </label>
+          </>
+        )}
       </section>
     </div>
   );

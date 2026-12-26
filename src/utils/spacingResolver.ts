@@ -16,14 +16,14 @@ export const SPACING_BLOCK_TYPES: SpacingBlockType[] = [
 ];
 
 export const SPACING_BLOCK_LABELS: Record<SpacingBlockType, string> = {
-  h1: 'H1',
+  h1: 'Title (H1)',
   h2: 'H2',
   h3: 'H3',
   paragraph: 'Paragraph',
   bullet: 'Bullet',
 };
 
-export type SpacingKey = keyof SpacingOverrides;
+export type SpacingKey = keyof SpacingValues;
 export type SpacingSource = 'line' | 'block' | 'global';
 
 export interface SpacingValues {
@@ -144,6 +144,163 @@ export function resolveSpacing(
   };
 }
 
+export type ParagraphKey =
+  | 'alignment'
+  | 'indentLeft'
+  | 'indentRight'
+  | 'indentFirstLine'
+  | 'spaceBeforeRows'
+  | 'spaceAfterRows'
+  | 'fontSizeMultiplier'
+  | 'inkColor'
+  | 'underlineOverride'
+  | 'alignmentVariation';
+
+export interface ResolvedParagraphField<T> {
+  value: T;
+  source: SpacingSource;
+  parentSource: 'block' | 'global';
+}
+
+export interface ResolvedParagraph {
+  alignment: ResolvedParagraphField<'left' | 'center' | 'right' | 'justify'>;
+  indentLeft: ResolvedParagraphField<number>;
+  indentRight: ResolvedParagraphField<number>;
+  indentFirstLine: ResolvedParagraphField<number>;
+  spaceBeforeRows: ResolvedParagraphField<number>;
+  spaceAfterRows: ResolvedParagraphField<number>;
+  fontSizeMultiplier: ResolvedParagraphField<number>;
+  inkColor: ResolvedParagraphField<string>;
+  underlineOverride: ResolvedParagraphField<'on' | 'off' | null>;
+  alignmentVariation: ResolvedParagraphField<number>;
+  hasAnyOverride: boolean;
+}
+
+function resolveGenericField<T>(
+  blockVal: T | undefined,
+  lineVal: T | undefined,
+  defaultVal: T
+): ResolvedParagraphField<T> {
+  const hasBlock = blockVal !== undefined;
+  const parentSource: 'block' | 'global' = hasBlock ? 'block' : 'global';
+  if (lineVal !== undefined) {
+    return { value: lineVal, source: 'line', parentSource };
+  }
+  if (hasBlock) {
+    return { value: blockVal as T, source: 'block', parentSource: 'global' };
+  }
+  return { value: defaultVal, source: 'global', parentSource: 'global' };
+}
+
+/**
+ * Resolves effective paragraph controls with strict priority:
+ *   line override > block-type override > default (Arabic defaults to right alignment).
+ */
+export function resolveParagraph(
+  config: HandwritingConfig,
+  blockOverrides: BlockSpacingOverrides | undefined,
+  blockType: BlockType,
+  direction: 'ltr' | 'rtl',
+  lineOverride: LineOverride | undefined
+): ResolvedParagraph {
+  const normalizedBlock = normalizeSpacingBlockType(blockType);
+  const blockOv = normalizedBlock ? blockOverrides?.[normalizedBlock] : undefined;
+  const defaultAlignment: 'left' | 'right' = direction === 'rtl' ? 'right' : 'left';
+
+  const alignment = resolveGenericField(
+    blockOv?.alignment,
+    lineOverride?.alignment,
+    defaultAlignment
+  );
+  const indentLeft = resolveGenericField(
+    blockOv?.indentLeft,
+    lineOverride?.indentLeft,
+    0
+  );
+  const indentRight = resolveGenericField(
+    blockOv?.indentRight,
+    lineOverride?.indentRight,
+    0
+  );
+  const indentFirstLine = resolveGenericField(
+    blockOv?.indentFirstLine,
+    lineOverride?.indentFirstLine,
+    0
+  );
+  const spaceBeforeRows = resolveGenericField(
+    blockOv?.spaceBeforeRows,
+    lineOverride?.spaceBeforeRows,
+    0
+  );
+  const spaceAfterRows = resolveGenericField(
+    blockOv?.spaceAfterRows,
+    lineOverride?.spaceAfterRows,
+    0
+  );
+  const fontSizeMultiplier = resolveGenericField(
+    blockOv?.fontSizeMultiplier,
+    lineOverride?.fontSizeMultiplier,
+    1
+  );
+  const inkColor = resolveGenericField(
+    blockOv?.inkColor,
+    lineOverride?.inkColor,
+    config.inkColor
+  );
+  const underlineOverride = resolveGenericField<'on' | 'off' | null>(
+    blockOv?.underlineOverride,
+    lineOverride?.underlineOverride,
+    null
+  );
+  const alignmentVariation = resolveGenericField(
+    blockOv?.alignmentVariation,
+    lineOverride?.alignmentVariation,
+    0
+  );
+
+  const hasAnyOverride =
+    alignment.source !== 'global' ||
+    indentLeft.source !== 'global' ||
+    indentRight.source !== 'global' ||
+    indentFirstLine.source !== 'global' ||
+    spaceBeforeRows.source !== 'global' ||
+    spaceAfterRows.source !== 'global' ||
+    fontSizeMultiplier.source !== 'global' ||
+    inkColor.source !== 'global' ||
+    underlineOverride.source !== 'global' ||
+    alignmentVariation.source !== 'global';
+
+  return {
+    alignment,
+    indentLeft,
+    indentRight,
+    indentFirstLine,
+    spaceBeforeRows,
+    spaceAfterRows,
+    fontSizeMultiplier,
+    inkColor,
+    underlineOverride,
+    alignmentVariation,
+    hasAnyOverride,
+  };
+}
+
+export function hasAnyParagraphKey(ov: SpacingOverrides | LineOverride | undefined): boolean {
+  if (!ov) return false;
+  return (
+    ov.alignment !== undefined ||
+    ov.indentLeft !== undefined ||
+    ov.indentRight !== undefined ||
+    ov.indentFirstLine !== undefined ||
+    ov.spaceBeforeRows !== undefined ||
+    ov.spaceAfterRows !== undefined ||
+    (ov.fontSizeMultiplier !== undefined && ov.fontSizeMultiplier !== 1) ||
+    ov.inkColor !== undefined ||
+    ov.underlineOverride !== undefined ||
+    ov.alignmentVariation !== undefined
+  );
+}
+
 export function hasAnySpacingKey(ov: SpacingOverrides | LineOverride | undefined): boolean {
   if (!ov) return false;
   return (
@@ -152,6 +309,10 @@ export function hasAnySpacingKey(ov: SpacingOverrides | LineOverride | undefined
     ov.wordGapRatio !== undefined ||
     ov.wordGapVariation !== undefined
   );
+}
+
+export function hasAnyBlockOverrideKey(ov: SpacingOverrides | undefined): boolean {
+  return hasAnySpacingKey(ov) || hasAnyParagraphKey(ov);
 }
 
 /** Strips undefined keys so unset/inherited values are never stored as copies. */
@@ -168,6 +329,36 @@ export function cleanSpacingOverrides(ov: SpacingOverrides): SpacingOverrides | 
   }
   if (ov.wordGapVariation !== undefined && Number.isFinite(ov.wordGapVariation)) {
     out.wordGapVariation = ov.wordGapVariation;
+  }
+  if (ov.alignment !== undefined) {
+    out.alignment = ov.alignment;
+  }
+  if (ov.indentLeft !== undefined && Number.isFinite(ov.indentLeft)) {
+    out.indentLeft = ov.indentLeft;
+  }
+  if (ov.indentRight !== undefined && Number.isFinite(ov.indentRight)) {
+    out.indentRight = ov.indentRight;
+  }
+  if (ov.indentFirstLine !== undefined && Number.isFinite(ov.indentFirstLine)) {
+    out.indentFirstLine = ov.indentFirstLine;
+  }
+  if (ov.spaceBeforeRows !== undefined && Number.isFinite(ov.spaceBeforeRows)) {
+    out.spaceBeforeRows = Math.max(0, Math.round(ov.spaceBeforeRows));
+  }
+  if (ov.spaceAfterRows !== undefined && Number.isFinite(ov.spaceAfterRows)) {
+    out.spaceAfterRows = Math.max(0, Math.round(ov.spaceAfterRows));
+  }
+  if (ov.fontSizeMultiplier !== undefined && Number.isFinite(ov.fontSizeMultiplier)) {
+    out.fontSizeMultiplier = ov.fontSizeMultiplier;
+  }
+  if (ov.inkColor !== undefined && typeof ov.inkColor === 'string' && ov.inkColor.length > 0) {
+    out.inkColor = ov.inkColor;
+  }
+  if (ov.underlineOverride === 'on' || ov.underlineOverride === 'off') {
+    out.underlineOverride = ov.underlineOverride;
+  }
+  if (ov.alignmentVariation !== undefined && Number.isFinite(ov.alignmentVariation)) {
+    out.alignmentVariation = ov.alignmentVariation;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

@@ -7,16 +7,21 @@ import type {
   DocumentLine,
   HandwritingConfig,
   LineOverride,
+  ParagraphAlignment,
   SpacingBlockType,
   SpacingOverrides,
   TextDirection,
+  UnderlineOverride,
 } from '../types/handwriting';
 import {
   SPACING_BLOCK_LABELS,
   SPACING_BLOCK_TYPES,
+  hasAnyBlockOverrideKey,
+  hasAnyParagraphKey,
   hasAnySpacingKey,
   normalizeSpacingBlockType,
   resolveGlobalSpacing,
+  resolveParagraph,
   resolveSpacing,
   type SpacingKey,
   type SpacingSource,
@@ -93,7 +98,20 @@ const SPACING_CONTROLS: SpacingControlDef[] = [
   },
 ];
 
+const ALIGNMENT_OPTIONS: Array<{ value: ParagraphAlignment; label: string }> = [
+  { value: 'left', label: 'Left' },
+  { value: 'center', label: 'Centre' },
+  { value: 'right', label: 'Right' },
+  { value: 'justify', label: 'Justify' },
+];
+
 function formatSourceLabel(source: SpacingSource): string {
+  if (source === 'line') return 'Line';
+  if (source === 'block') return 'Block type';
+  return 'Default';
+}
+
+function formatSpacingSourceLabel(source: SpacingSource): string {
   if (source === 'line') return 'Line';
   if (source === 'block') return 'Block type';
   return 'Global';
@@ -119,13 +137,12 @@ function formatBlockLabel(blockType: BlockType): string {
 function hasCustomOverride(ov: LineOverride | undefined): boolean {
   if (!ov) return false;
   return (
-    (ov.fontSizeMultiplier !== undefined && ov.fontSizeMultiplier !== 1) ||
     (ov.lineSpacingMultiplier !== undefined && ov.lineSpacingMultiplier !== 1) ||
     ov.messiness !== undefined ||
     ov.pressureVariation !== undefined ||
-    ov.inkColor !== undefined ||
     (ov.direction !== undefined && ov.direction !== 'auto') ||
-    hasAnySpacingKey(ov)
+    hasAnySpacingKey(ov) ||
+    hasAnyParagraphKey(ov)
   );
 }
 
@@ -173,8 +190,21 @@ export function LinesPanel({
   const selectedLineBlockNorm = selectedLine
     ? normalizeSpacingBlockType(selectedLine.blockType)
     : null;
+  const selectedLineDirection: TextDirection = selectedLine
+    ? selectedOverride.direction && selectedOverride.direction !== 'auto'
+      ? selectedOverride.direction
+      : selectedLine.direction
+    : 'ltr';
+  const resolvedLineParagraph = selectedLine
+    ? resolveParagraph(
+        config,
+        blockSpacingOverrides,
+        selectedLine.blockType,
+        selectedLineDirection,
+        selectedOverride
+      )
+    : null;
 
-  const effectiveSize = selectedOverride.fontSizeMultiplier ?? 1;
   const effectiveSpacing = selectedOverride.lineSpacingMultiplier ?? 1;
   const effectiveMessiness =
     selectedOverride.messiness !== undefined
@@ -184,7 +214,6 @@ export function LinesPanel({
     selectedOverride.pressureVariation !== undefined
       ? selectedOverride.pressureVariation
       : config.pressureVariation;
-  const effectiveInk = selectedOverride.inkColor ?? config.inkColor;
   const effectiveDirection = selectedOverride.direction ?? 'auto';
 
   return (
@@ -234,6 +263,25 @@ export function LinesPanel({
               }
               if (hasAnySpacingKey(ov)) {
                 summaryParts.push('spacing');
+              }
+              if (ov?.alignment) {
+                summaryParts.push(ov.alignment);
+              }
+              if (
+                ov?.indentLeft !== undefined ||
+                ov?.indentRight !== undefined ||
+                ov?.indentFirstLine !== undefined
+              ) {
+                summaryParts.push('indent');
+              }
+              if (ov?.spaceBeforeRows || ov?.spaceAfterRows) {
+                summaryParts.push('rows');
+              }
+              if (ov?.underlineOverride) {
+                summaryParts.push(`ul:${ov.underlineOverride}`);
+              }
+              if (ov?.alignmentVariation !== undefined && ov.alignmentVariation > 0) {
+                summaryParts.push(`±${ov.alignmentVariation}px`);
               }
 
               return (
@@ -393,7 +441,7 @@ export function LinesPanel({
                     <div className="flex items-center gap-1 flex-wrap">
                       {SPACING_BLOCK_TYPES.map((bt) => {
                         const active = selectedBlockType === bt;
-                        const hasOv = hasAnySpacingKey(blockSpacingOverrides[bt]);
+                        const hasOv = hasAnyBlockOverrideKey(blockSpacingOverrides[bt]);
                         return (
                           <button
                             key={bt}
@@ -424,7 +472,7 @@ export function LinesPanel({
                       <span>
                         Editing <strong className="text-[#111827]">{SPACING_BLOCK_LABELS[selectedBlockType]}</strong> block defaults
                       </span>
-                      {hasAnySpacingKey(selectedBlockSpacing) && (
+                      {hasAnyBlockOverrideKey(selectedBlockSpacing) && (
                         <button
                           id="btn-reset-block-spacing"
                           type="button"
@@ -466,7 +514,7 @@ export function LinesPanel({
                     </div>
                     {!selectedLineBlockNorm && (
                       <p className="text-[10px] text-[#6B7280]">
-                        Block-type spacing overrides apply to H1, H2, H3, Paragraph, and Bullet. This line inherits from Global.
+                        Block-type overrides apply to Title (H1), H2, H3, Paragraph, and Bullet. This line inherits from Global.
                       </p>
                     )}
                   </div>
@@ -511,7 +559,7 @@ export function LinesPanel({
                                 effectiveField.source
                               )}`}
                             >
-                              {formatSourceLabel(effectiveField.source)}
+                              {formatSpacingSourceLabel(effectiveField.source)}
                             </span>
                             <span
                               data-spacing-value={ctrl.key}
@@ -570,31 +618,467 @@ export function LinesPanel({
                 </div>
               </div>
 
-              {/* Font Size Multiplier (0.5x - 3.0x) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <label htmlFor="line-font-mult" className="font-medium text-[#374151]">
-                    Font Size Multiplier
-                  </label>
-                  <span className="font-mono tabular-nums text-[#1E3A8A] font-medium">
-                    {effectiveSize.toFixed(2)}x
-                  </span>
-                </div>
-                <input
-                  id="line-font-mult"
-                  type="range"
-                  min={0.5}
-                  max={3.0}
-                  step={0.05}
-                  value={effectiveSize}
-                  onChange={(e) =>
-                    onUpdateLineOverride(activeIndex, {
-                      fontSizeMultiplier: parseFloat(e.target.value),
-                    })
+              {/* Scoped Paragraph Controls (Block type / Single line) */}
+              {(() => {
+                const isBlockScope = spacingScope === 'block';
+                const blockOv = selectedBlockSpacing;
+                const updatePara = (patch: Partial<SpacingOverrides>) => {
+                  if (isBlockScope) {
+                    onUpdateBlockSpacing(selectedBlockType, patch);
+                  } else {
+                    onUpdateLineOverride(activeIndex, patch as Partial<LineOverride>);
                   }
-                  className="studio-slider"
-                />
-              </div>
+                };
+                const getNumField = (
+                  key:
+                    | 'indentLeft'
+                    | 'indentRight'
+                    | 'indentFirstLine'
+                    | 'spaceBeforeRows'
+                    | 'spaceAfterRows'
+                    | 'fontSizeMultiplier'
+                    | 'alignmentVariation',
+                  fallback: number
+                ) => {
+                  if (isBlockScope) {
+                    const own = blockOv?.[key];
+                    return {
+                      value: own ?? fallback,
+                      source: (own !== undefined ? 'block' : 'global') as SpacingSource,
+                      canReset: own !== undefined,
+                      resetTarget: 'default',
+                    };
+                  }
+                  const res = resolvedLineParagraph![key];
+                  return {
+                    value: res.value,
+                    source: res.source,
+                    canReset: selectedOverride[key] !== undefined,
+                    resetTarget: res.parentSource === 'block' ? 'block type' : 'default',
+                  };
+                };
+
+                const effAlign = isBlockScope
+                  ? {
+                      value: blockOv?.alignment ?? 'left',
+                      source: (blockOv?.alignment !== undefined
+                        ? 'block'
+                        : 'global') as SpacingSource,
+                      canReset: blockOv?.alignment !== undefined,
+                      resetTarget: 'default',
+                    }
+                  : {
+                      value: resolvedLineParagraph!.alignment.value,
+                      source: resolvedLineParagraph!.alignment.source,
+                      canReset: selectedOverride.alignment !== undefined,
+                      resetTarget:
+                        resolvedLineParagraph!.alignment.parentSource === 'block'
+                          ? 'block type'
+                          : 'default',
+                    };
+
+                const effInk = isBlockScope
+                  ? {
+                      value: blockOv?.inkColor ?? config.inkColor,
+                      source: (blockOv?.inkColor !== undefined
+                        ? 'block'
+                        : 'global') as SpacingSource,
+                      canReset: blockOv?.inkColor !== undefined,
+                      resetTarget: 'default',
+                    }
+                  : {
+                      value: resolvedLineParagraph!.inkColor.value,
+                      source: resolvedLineParagraph!.inkColor.source,
+                      canReset: selectedOverride.inkColor !== undefined,
+                      resetTarget:
+                        resolvedLineParagraph!.inkColor.parentSource === 'block'
+                          ? 'block type'
+                          : 'default',
+                    };
+
+                const effUnderline = isBlockScope
+                  ? {
+                      value: (blockOv?.underlineOverride ?? null) as UnderlineOverride | null,
+                      source: (blockOv?.underlineOverride !== undefined
+                        ? 'block'
+                        : 'global') as SpacingSource,
+                      canReset: blockOv?.underlineOverride !== undefined,
+                      resetTarget: 'default',
+                    }
+                  : {
+                      value: resolvedLineParagraph!.underlineOverride.value,
+                      source: resolvedLineParagraph!.underlineOverride.source,
+                      canReset: selectedOverride.underlineOverride !== undefined,
+                      resetTarget:
+                        resolvedLineParagraph!.underlineOverride.parentSource === 'block'
+                          ? 'block type'
+                          : 'default',
+                    };
+
+                const sliderRows: Array<{
+                  key:
+                    | 'indentLeft'
+                    | 'indentRight'
+                    | 'indentFirstLine'
+                    | 'spaceBeforeRows'
+                    | 'spaceAfterRows'
+                    | 'fontSizeMultiplier'
+                    | 'alignmentVariation';
+                  id: string;
+                  label: string;
+                  min: number;
+                  max: number;
+                  step: number;
+                  defaultVal: number;
+                  format: (v: number) => string;
+                  isInt?: boolean;
+                }> = [
+                  {
+                    key: 'indentLeft',
+                    id: 'slider-para-indent-left',
+                    label: 'Left Indent',
+                    min: 0,
+                    max: 200,
+                    step: 2,
+                    defaultVal: 0,
+                    format: (v) => `${Math.round(v)}px`,
+                  },
+                  {
+                    key: 'indentRight',
+                    id: 'slider-para-indent-right',
+                    label: 'Right Indent',
+                    min: 0,
+                    max: 200,
+                    step: 2,
+                    defaultVal: 0,
+                    format: (v) => `${Math.round(v)}px`,
+                  },
+                  {
+                    key: 'indentFirstLine',
+                    id: 'slider-para-indent-first',
+                    label: 'First-Line Indent',
+                    min: -60,
+                    max: 160,
+                    step: 2,
+                    defaultVal: 0,
+                    format: (v) => `${Math.round(v)}px`,
+                  },
+                  {
+                    key: 'spaceBeforeRows',
+                    id: 'slider-para-space-before',
+                    label: 'Space Before',
+                    min: 0,
+                    max: 6,
+                    step: 1,
+                    defaultVal: 0,
+                    format: (v) => `${Math.round(v)} ${Math.round(v) === 1 ? 'row' : 'rows'}`,
+                    isInt: true,
+                  },
+                  {
+                    key: 'spaceAfterRows',
+                    id: 'slider-para-space-after',
+                    label: 'Space After',
+                    min: 0,
+                    max: 6,
+                    step: 1,
+                    defaultVal: 0,
+                    format: (v) => `${Math.round(v)} ${Math.round(v) === 1 ? 'row' : 'rows'}`,
+                    isInt: true,
+                  },
+                  {
+                    key: 'fontSizeMultiplier',
+                    id: 'line-font-mult',
+                    label: 'Text Size',
+                    min: 0.5,
+                    max: 3.0,
+                    step: 0.05,
+                    defaultVal: 1,
+                    format: (v) => `${v.toFixed(2)}×`,
+                  },
+                  {
+                    key: 'alignmentVariation',
+                    id: 'slider-para-align-var',
+                    label: 'Alignment Variation',
+                    min: 0,
+                    max: 12,
+                    step: 0.5,
+                    defaultVal: 0,
+                    format: (v) => (v === 0 ? 'Off' : `±${v.toFixed(1)}px`),
+                  },
+                ];
+
+                const hasScopeParaOverride = isBlockScope
+                  ? hasAnyParagraphKey(blockOv)
+                  : hasAnyParagraphKey(selectedOverride);
+
+                return (
+                  <div className="rounded-lg border border-[#E4E6EB] bg-white p-3 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-semibold text-[#111827]">
+                          Paragraph Controls
+                        </h4>
+                        <p className="text-[10px] text-[#6B7280]">
+                          {isBlockScope
+                            ? `Block: ${SPACING_BLOCK_LABELS[selectedBlockType]}`
+                            : `Line ${String(activeIndex + 1).padStart(2, '0')}`}{' '}
+                          · line → block type → default
+                        </p>
+                      </div>
+                      {hasScopeParaOverride && (
+                        <button
+                          id="btn-reset-para-scope"
+                          type="button"
+                          onClick={() =>
+                            updatePara({
+                              alignment: undefined,
+                              indentLeft: undefined,
+                              indentRight: undefined,
+                              indentFirstLine: undefined,
+                              spaceBeforeRows: undefined,
+                              spaceAfterRows: undefined,
+                              fontSizeMultiplier: undefined,
+                              inkColor: undefined,
+                              underlineOverride: undefined,
+                              alignmentVariation: undefined,
+                            })
+                          }
+                          className="text-[11px] font-medium text-[#1E3A8A] hover:underline cursor-pointer shrink-0"
+                        >
+                          Reset paragraph
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Alignment */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-[#374151]">Alignment</span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            data-para-source="alignment"
+                            className={`px-1.5 py-0.5 text-[10px] font-medium rounded border leading-none ${sourceBadgeClass(
+                              effAlign.source
+                            )}`}
+                          >
+                            {formatSourceLabel(effAlign.source)}
+                          </span>
+                          {effAlign.canReset && (
+                            <button
+                              id="btn-para-alignment-reset"
+                              type="button"
+                              title={`Reset to ${effAlign.resetTarget}`}
+                              onClick={() => updatePara({ alignment: undefined })}
+                              className="text-[#6B7280] hover:text-[#111827] cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1 p-0.5 bg-[#EAECEF] rounded-md">
+                        {ALIGNMENT_OPTIONS.map((opt) => {
+                          const active = effAlign.value === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              id={`btn-para-align-${opt.value}`}
+                              type="button"
+                              onClick={() => updatePara({ alignment: opt.value })}
+                              className={`py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-white text-[#111827] shadow-xs'
+                                  : 'text-[#4B5563] hover:text-[#111827]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[10px] text-[#6B7280]">
+                        Arabic defaults to right. Left/Right refer to visual page sides. Justify widens word gaps only (skips last line &amp; &gt;2× gaps).
+                      </p>
+                    </div>
+
+                    {/* Sliders */}
+                    <div className="space-y-2.5">
+                      {sliderRows.map((row) => {
+                        const field = getNumField(row.key, row.defaultVal);
+                        return (
+                          <div key={row.key} className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <label htmlFor={row.id} className="font-medium text-[#374151]">
+                                {row.label}
+                              </label>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span
+                                  data-para-source={row.key}
+                                  className={`px-1.5 py-0.5 text-[10px] font-medium rounded border leading-none ${sourceBadgeClass(
+                                    field.source
+                                  )}`}
+                                >
+                                  {formatSourceLabel(field.source)}
+                                </span>
+                                <span
+                                  data-para-value={row.key}
+                                  className="font-mono tabular-nums text-[#111827] font-medium min-w-[46px] text-right"
+                                >
+                                  {row.format(field.value)}
+                                </span>
+                                {field.canReset && (
+                                  <button
+                                    id={`${row.id}-reset`}
+                                    type="button"
+                                    title={`Reset to ${field.resetTarget}`}
+                                    onClick={() => updatePara({ [row.key]: undefined })}
+                                    className="text-[#6B7280] hover:text-[#111827] cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <input
+                              id={row.id}
+                              type="range"
+                              min={row.min}
+                              max={row.max}
+                              step={row.step}
+                              value={field.value}
+                              onChange={(e) => {
+                                const raw = row.isInt
+                                  ? parseInt(e.target.value, 10)
+                                  : parseFloat(e.target.value);
+                                updatePara({ [row.key]: raw });
+                              }}
+                              className="studio-slider"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Underline On / Off */}
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-[#374151]">Underline</span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            data-para-source="underlineOverride"
+                            className={`px-1.5 py-0.5 text-[10px] font-medium rounded border leading-none ${sourceBadgeClass(
+                              effUnderline.source
+                            )}`}
+                          >
+                            {formatSourceLabel(effUnderline.source)}
+                          </span>
+                          {effUnderline.canReset && (
+                            <button
+                              id="btn-para-underline-reset"
+                              type="button"
+                              title={`Reset to ${effUnderline.resetTarget}`}
+                              onClick={() => updatePara({ underlineOverride: undefined })}
+                              className="text-[#6B7280] hover:text-[#111827] cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#EAECEF] rounded-md">
+                        {(
+                          [
+                            { id: 'inherit', label: 'Inherit', val: undefined },
+                            { id: 'on', label: 'On', val: 'on' as UnderlineOverride },
+                            { id: 'off', label: 'Off', val: 'off' as UnderlineOverride },
+                          ] as const
+                        ).map((opt) => {
+                          const active =
+                            opt.val === undefined
+                              ? effUnderline.value === null
+                              : effUnderline.value === opt.val;
+                          return (
+                            <button
+                              key={opt.id}
+                              id={`btn-para-underline-${opt.id}`}
+                              type="button"
+                              onClick={() => updatePara({ underlineOverride: opt.val })}
+                              className={`py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-white text-[#111827] shadow-xs'
+                                  : 'text-[#4B5563] hover:text-[#111827]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Ink Color */}
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-[#374151]">Ink Color</span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            data-para-source="inkColor"
+                            className={`px-1.5 py-0.5 text-[10px] font-medium rounded border leading-none ${sourceBadgeClass(
+                              effInk.source
+                            )}`}
+                          >
+                            {formatSourceLabel(effInk.source)}
+                          </span>
+                          <span className="font-mono uppercase text-[#6B7280]">
+                            {effInk.value}
+                          </span>
+                          {effInk.canReset && (
+                            <button
+                              id="btn-para-ink-reset"
+                              type="button"
+                              title={`Reset to ${effInk.resetTarget}`}
+                              onClick={() => updatePara({ inkColor: undefined })}
+                              className="text-[#6B7280] hover:text-[#111827] cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {INK_SWATCHES.map((swatch) => {
+                          const active =
+                            effInk.value.toLowerCase() === swatch.hex.toLowerCase() &&
+                            effInk.canReset;
+                          return (
+                            <button
+                              key={swatch.hex}
+                              type="button"
+                              title={swatch.name}
+                              onClick={() => updatePara({ inkColor: swatch.hex })}
+                              className={`w-6 h-6 rounded-full border transition-transform cursor-pointer ${
+                                active
+                                  ? 'ring-2 ring-offset-1 ring-[#1E3A8A] scale-105 border-white'
+                                  : 'border-black/15 hover:scale-105'
+                              }`}
+                              style={{ backgroundColor: swatch.hex }}
+                            />
+                          );
+                        })}
+                        <label className="ml-auto inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-[#374151] border border-[#D1D5DB] rounded-md bg-white hover:border-[#1E3A8A] cursor-pointer">
+                          <input
+                            type="color"
+                            value={effInk.value}
+                            onChange={(e) => updatePara({ inkColor: e.target.value })}
+                            className="w-3.5 h-3.5 border-0 p-0 bg-transparent cursor-pointer"
+                          />
+                          <span>Pick</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Line Spacing Multiplier (0.5x - 4.0x) */}
               <div className="space-y-1.5">
@@ -702,65 +1186,6 @@ export function LinesPanel({
                   }
                   className="studio-slider"
                 />
-              </div>
-
-              {/* Per-Line Script Ink Color */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-[#374151]">Line Ink Color</span>
-                  <div className="flex items-center gap-2">
-                    {selectedOverride.inkColor && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateLineOverride(activeIndex, { inkColor: undefined })
-                        }
-                        className="text-[11px] text-[#6B7280] hover:text-[#1E3A8A] cursor-pointer"
-                      >
-                        Use global
-                      </button>
-                    )}
-                    <span className="font-mono tabular-nums text-[#6B7280] uppercase">
-                      {effectiveInk}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 flex-wrap">
-                  {INK_SWATCHES.map((swatch) => {
-                    const active =
-                      selectedOverride.inkColor?.toLowerCase() ===
-                      swatch.hex.toLowerCase();
-                    return (
-                      <button
-                        key={swatch.hex}
-                        type="button"
-                        title={swatch.name}
-                        onClick={() =>
-                          onUpdateLineOverride(activeIndex, { inkColor: swatch.hex })
-                        }
-                        className={`w-6 h-6 rounded-full border transition-transform cursor-pointer ${
-                          active
-                            ? 'ring-2 ring-offset-1 ring-[#1E3A8A] scale-105 border-white'
-                            : 'border-black/15 hover:scale-105'
-                        }`}
-                        style={{ backgroundColor: swatch.hex }}
-                      />
-                    );
-                  })}
-
-                  <label className="ml-auto inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-[#374151] border border-[#D1D5DB] rounded-md bg-white hover:border-[#1E3A8A] cursor-pointer">
-                    <input
-                      type="color"
-                      value={effectiveInk}
-                      onChange={(e) =>
-                        onUpdateLineOverride(activeIndex, { inkColor: e.target.value })
-                      }
-                      className="w-3.5 h-3.5 border-0 p-0 bg-transparent cursor-pointer"
-                    />
-                    <span>Pick</span>
-                  </label>
-                </div>
               </div>
 
               {/* Direction Override */}

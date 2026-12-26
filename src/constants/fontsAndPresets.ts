@@ -355,7 +355,7 @@ export const PAPER_SWATCHES = [
 
 export const DEFAULT_CONFIG: HandwritingConfig = {
   // Genuine fine-tip Latin + authentic Ruqaa Arabic handwriting defaults
-  englishFont: 'Bad Script',
+  englishFont: MY_HANDWRITING_FONT,
   arabicFont: 'Aref Ruqaa',
   customEnglishFont: null,
   customArabicFont: null,
@@ -365,35 +365,37 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   fontWeight: 'auto',
   inkDensity: 0.9,
   tool: 'ballpoint',
-  inkColor: '#1B2A4A',
+  inkColor: '#1F3A73',
 
   // Primary correlated letter-level ink variation; secondary restrained within-stroke physics
   messiness: 0.34,
   letterInkVariation: 0.64,
-  pressureVariation: 0.44,
+  pressureVariation: 1.5,
   inkFlowVariation: 0.2,
   inkAccumulation: 0.34,
   terminalVariation: 0.24,
   edgeRoughness: 0.2,
-  edgeWear: 0,
-  underlineWobble: 0.35,
+  edgeWear: 0.55,
+  underlineWobble: 0.72,
   underlineOffset: 0.42,
   underlineRuler: false,
   glyphVariantMixing: true,
   latinGlyphWarp: false,
   latinInkTexture: false,
-  myHandwritingStrokeWidth: 7,
-  myHandwritingStrokeToORatio: 0.115,
-  myHandwritingSmoothing: 0.45,
-  myHandwritingPressureStrength: 0.5,
-  myHandwritingTaperStrength: 0.35,
-  myHandwritingTaperLengthPct: 0.12,
+  myHandwritingStrokeWidth: 4,
+  myHandwritingStrokeToORatio: 0.065,
+  myHandwritingSmoothing: 1.0,
+  myHandwritingPressureStrength: 2.0,
+  myHandwritingTaperStrength: 0.8,
+  myHandwritingTaperLengthPct: 0.15,
   myHandwritingInkSpacing: true,
   myHandwritingLetterGap: 0.15,
   myHandwritingLetterGapVariation: 0.2,
-  myHandwritingWordGapRatio: 0.65,
+  myHandwritingWordGapRatio: 0.85,
   myHandwritingWordGapBase: 44,
   myHandwritingWordGapVariation: 0.22,
+  myHandwritingLineSlope: 0.15,
+  myHandwritingLineWave: 0.15,
   randomSeed: 42,
 
   baseFontSize: 32,
@@ -405,8 +407,8 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   marginBottom: 96,
   marginX: 116,
 
-  paperColor: '#F7F4EC',
-  paperGrain: 0.42,
+  paperColor: '#FAF9F6',
+  paperGrain: 0.54,
   spineLighting: 0.36,
   bleedThrough: 0.28,
   showRuledLines: true,
@@ -414,15 +416,15 @@ export const DEFAULT_CONFIG: HandwritingConfig = {
   ruleLineColor: '#B8CBE0',
   marginLineColor: '#DDA0A3',
 
-  // Clean lossless 300 DPI by default; optional scan simulation toggleable
-  scanEnabled: false,
-  scanNoise: 0.18,
+  // Scanned document simulation enabled by default
+  scanEnabled: true,
+  scanNoise: 0.6,
   scanLighting: 0.28,
   scanColorShift: 0.26,
   scanVignette: 0.22,
-  scanContrast: 0.12,
+  scanContrast: 0.7,
   scanRotation: 0.38,
-  scanBlur: 0.08,
+  scanBlur: 0.35,
   pdfJpegQuality: 0.84,
 };
 
@@ -603,11 +605,5 @@ When a ray of light crosses the boundary between two transparent media, its phas
 - Incident rays entering a denser medium bend *toward* the surface normal.
 - Total internal reflection occurs only when light travels from a **higher** index to a **lower** index past the __critical angle__.
 - Dispersion separates white light into spectral bands because refractive index varies slightly with wavelength.
-
-[fs:1.15] ## ملاحظات باللغة العربية (RTL)
-
-عندما ينتقل الضوء بين وسطين شفافين مختلفين في الكثافة الضوئية، يتغير اتجاه الشعاع وفقاً لـ **قانون سنيل** للانكسار.
-- تزداد زاوية الانكسار عند الانتقال إلى وسط أقل كثافة.
-- يمكن تخصيص حجم الخط والمسافات ولون الحبر لكل سطر بشكل مستقل من تبويب الأسطر.
 
 __Experiment Conclusion:__ Measured refractive index of crown glass was **1.518**, matching theoretical values within *0.4% error*.`;

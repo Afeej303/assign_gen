@@ -22,7 +22,7 @@ export type FontWeightPreference = 'auto' | 200 | 300 | 400 | 500 | 600;
 
 export type InputMode = 'markdown' | 'rich-paste' | 'docx';
 
-export type InspectorTab = 'content' | 'style' | 'page' | 'lines' | 'glyphs';
+export type InspectorTab = 'content' | 'style' | 'page' | 'lines' | 'facing-sheet' | 'glyphs';
 
 export interface TextRun {
   text: string;
@@ -42,22 +42,33 @@ export interface DocumentLine {
 }
 
 export type SpacingBlockType = 'h1' | 'h2' | 'h3' | 'paragraph' | 'bullet';
+export type ParagraphAlignment = 'left' | 'center' | 'right' | 'justify';
+export type UnderlineOverride = 'on' | 'off';
 
 export interface SpacingOverrides {
   letterGap?: number; // target horizontal ink gap in "o"-width units (0.04 - 0.40)
   letterGapVariation?: number; // 0 - 0.80 fractional variation per letter gap
   wordGapRatio?: number; // target word gap in "o"-width units (0.30 - 1.50)
   wordGapVariation?: number; // 0 - 0.80 fractional variation per word gap
+  // Paragraph controls (Lines tab only; priority: line > block type > default)
+  alignment?: ParagraphAlignment;
+  indentLeft?: number; // 0 - 200 logical px
+  indentRight?: number; // 0 - 200 logical px
+  indentFirstLine?: number; // -60 - 160 logical px
+  spaceBeforeRows?: number; // whole ruled rows (integer 0 - 6)
+  spaceAfterRows?: number; // whole ruled rows (integer 0 - 6)
+  fontSizeMultiplier?: number; // 0.5 - 3.0
+  inkColor?: string; // hex color override
+  underlineOverride?: UnderlineOverride; // 'on' | 'off' (unset = inherit)
+  alignmentVariation?: number; // 0 - 12 logical px seeded horizontal offset (0 = off)
 }
 
 export type BlockSpacingOverrides = Partial<Record<SpacingBlockType, SpacingOverrides>>;
 
 export interface LineOverride extends SpacingOverrides {
-  fontSizeMultiplier?: number; // 0.5 - 3.0
   lineSpacingMultiplier?: number; // 0.5 - 4.0
   messiness?: number; // 0 - 1
   pressureVariation?: number; // 0 - 3.0 (0% - 300%)
-  inkColor?: string; // hex color override
   direction?: 'auto' | TextDirection;
 }
 
@@ -167,6 +178,8 @@ export interface HandwritingConfig {
   myHandwritingWordGapRatio: number; // word gap in "o"-width units (clearly larger than letter gap)
   myHandwritingWordGapBase: number; // 16 - 96 normalized glyph px base space width (used by old metrics spacing)
   myHandwritingWordGapVariation: number; // 0 - 0.8 fractional seeded random variation per word gap
+  myHandwritingLineSlope: number; // 0 - 1 subtle per-line seeded baseline slope (0 = off)
+  myHandwritingLineWave: number; // 0 - 1 gentle slow per-line seeded baseline wave (0 = off)
   randomSeed: number;
 
   // Global Spacing & Margins

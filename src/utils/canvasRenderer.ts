@@ -33,7 +33,9 @@ import {
   deterministicSignedUnit,
   hashLineWordSeed,
   resolveGlobalSpacing,
+  resolveParagraph,
   resolveSpacing,
+  type ResolvedParagraph,
   type ResolvedSpacing,
 } from './spacingResolver';
 import type {
@@ -260,6 +262,7 @@ interface GlyphVisualLineData {
 interface WrappedVisualLine {
   sourceIndex: number;
   sublineIndex?: number;
+  isLastSubline?: boolean;
   blockType: BlockType;
   direction: TextDirection;
   isFirstSubline: boolean;
@@ -276,7 +279,102 @@ interface WrappedVisualLine {
   measuredWidth: number;
   availableWidth: number;
   spacing?: ResolvedSpacing;
+  paragraph?: ResolvedParagraph;
   glyphLine?: GlyphVisualLineData;
+}
+
+function applyUnderlineOverride(
+  runs: TextRun[],
+  underlineOverride: 'on' | 'off' | null
+): TextRun[] {
+  if (!underlineOverride) return runs;
+  const forceOn = underlineOverride === 'on';
+  return runs.map((r) => (r.underline === forceOn ? r : { ...r, underline: forceOn }));
+}
+
+function computeParagraphPlacement(
+  vl: WrappedVisualLine,
+  config: HandwritingConfig,
+  bulletIndent: number,
+  isRtl: boolean,
+  spaceCount: number,
+  avgNormalSpacePx: number
+): {
+  boxLeft: number;
+  boxRight: number;
+  startOffsetX: number;
+  bulletX: number;
+  justifyExtraPerSpace: number;
+} {
+  const p = vl.paragraph;
+  const indentLeft = p ? Math.max(0, p.indentLeft.value) : 0;
+  const indentRight = p ? Math.max(0, p.indentRight.value) : 0;
+  const indentFirst = p && vl.isFirstSubline ? p.indentFirstLine.value : 0;
+
+  let boxLeft = Math.max(20, config.marginX + indentLeft + (isRtl ? 0 : bulletIndent + indentFirst));
+  let boxRight = Math.min(
+    LOGICAL_WIDTH - 20,
+    LOGICAL_WIDTH - config.marginX - indentRight - (isRtl ? bulletIndent + indentFirst : 0)
+  );
+  if (boxRight - boxLeft < 140) {
+    boxRight = Math.min(LOGICAL_WIDTH - 20, boxLeft + 140);
+  }
+  const boxWidth = boxRight - boxLeft;
+  const align = p?.alignment.value ?? (isRtl ? 'right' : 'left');
+  const alignVarPx = p?.alignmentVariation.value ?? 0;
+  const alignJitter =
+    alignVarPx > 0.001
+      ? deterministicSignedUnit(
+          config.randomSeed,
+          vl.sourceIndex,
+          vl.sublineIndex ?? 0,
+          0,
+          5171
+        ) * alignVarPx
+      : 0;
+
+  let justifyExtraPerSpace = 0;
+  if (
+    align === 'justify' &&
+    !vl.isLastSubline &&
+    spaceCount > 0 &&
+    vl.measuredWidth < boxWidth &&
+    avgNormalSpacePx > 0.5
+  ) {
+    const slack = boxWidth - vl.measuredWidth;
+    const perSpace = slack / spaceCount;
+    // Never justify lines that would need word gaps over twice the normal size
+    if (perSpace <= avgNormalSpacePx) {
+      justifyExtraPerSpace = perSpace;
+    }
+  }
+
+  let startOffsetX = 0;
+  if (isRtl) {
+    if (align === 'left') {
+      startOffsetX = boxLeft + vl.measuredWidth + alignJitter;
+    } else if (align === 'center') {
+      startOffsetX = boxLeft + (boxWidth + vl.measuredWidth) * 0.5 + alignJitter;
+    } else {
+      // right or justify (visual right edge of page)
+      startOffsetX = boxRight + alignJitter;
+    }
+  } else {
+    if (align === 'right') {
+      startOffsetX = boxRight - vl.measuredWidth + alignJitter;
+    } else if (align === 'center') {
+      startOffsetX = boxLeft + (boxWidth - vl.measuredWidth) * 0.5 + alignJitter;
+    } else {
+      // left or justify (visual left edge of page)
+      startOffsetX = boxLeft + alignJitter;
+    }
+  }
+
+  const bulletX = isRtl
+    ? Math.min(LOGICAL_WIDTH - 12, boxRight + bulletIndent * 0.58)
+    : Math.max(12, boxLeft - bulletIndent * 0.58);
+
+  return { boxLeft, boxRight, startOffsetX, bulletX, justifyExtraPerSpace };
 }
 
 interface PaginatedPage {
@@ -353,9 +451,16 @@ function wrapGlyphRunsForLine(
   const direction: TextDirection = 'ltr';
   const fontFamily = MY_HANDWRITING_FONT;
   const fontMeta = getFontMeta(fontFamily, direction);
+  const resolvedParagraph = resolveParagraph(
+    config,
+    blockSpacingOverrides,
+    line.blockType,
+    direction,
+    override
+  );
   const headingScale = HEADING_SIZE_SCALES[line.blockType] ?? 1.0;
   const inlineScale = line.inlineFontScale ?? 1.0;
-  const overrideSizeScale = override?.fontSizeMultiplier ?? 1.0;
+  const overrideSizeScale = resolvedParagraph.fontSizeMultiplier.value;
 
   const fontSize = Math.max(
     12,
@@ -374,7 +479,11 @@ function wrapGlyphRunsForLine(
     config.baseLineSpacing * blockSpacingMult * overrideSpacingMult
   );
   const bulletIndent = line.blockType === 'bullet' ? Math.max(34, fontSize * 1.02) : 0;
-  const maxWidth = Math.max(220, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent);
+  const extraIndent = resolvedParagraph.hasAnyOverride
+    ? Math.max(0, resolvedParagraph.indentLeft.value) +
+      Math.max(0, resolvedParagraph.indentRight.value)
+    : 0;
+  const maxWidth = Math.max(180, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent - extraIndent);
   const { manifest, overrides, images, centerlines, fallbackIds, reversedStrokes, strokeEdits } = glyphCtx.data;
   const glyphScale = (fontSize * 0.72) / manifest.commonCapHeightPx;
   const useInkSpacing = config.myHandwritingInkSpacing ?? true;
@@ -425,7 +534,13 @@ function wrapGlyphRunsForLine(
   // Old metrics spacing parameters (preserved behind toggle for side-by-side comparison)
   const wordGapBase = config.myHandwritingWordGapBase ?? DEFAULT_GLYPH_SPACE_PX;
   const baseSpacePx = wordGapBase * glyphScale;
-  const inkColor = override?.inkColor ?? config.inkColor;
+  const inkColor = resolvedParagraph.inkColor.value;
+  const messiness =
+    override?.messiness !== undefined ? override.messiness : config.messiness;
+  const pressureVariation =
+    override?.pressureVariation !== undefined
+      ? override.pressureVariation
+      : config.pressureVariation;
 
   if (line.blockType === 'blank' || line.runs.length === 0) {
     return [
@@ -439,8 +554,8 @@ function wrapGlyphRunsForLine(
         fontMeta,
         lineAdvance,
         runs: [],
-        messiness: 0,
-        pressureVariation: 0,
+        messiness,
+        pressureVariation,
         inkColor,
         measuredWidth: 0,
         availableWidth: maxWidth,
@@ -607,14 +722,21 @@ function wrapGlyphRunsForLine(
       cursorX -= removed.advance;
     }
     if (lineItems.length > 0) {
-      const runs = mergeWordTokensToRuns(
-        lineChars.map((c) => ({
-          text: c.char,
-          bold: c.bold,
-          italic: c.italic,
-          underline: c.underline,
-        }))
+      const ulOv = resolvedParagraph.underlineOverride.value;
+      const runs = applyUnderlineOverride(
+        mergeWordTokensToRuns(
+          lineChars.map((c) => ({
+            text: c.char,
+            bold: c.bold,
+            italic: c.italic,
+            underline: c.underline,
+          }))
+        ),
+        ulOv
       );
+      const styledItems = ulOv
+        ? lineItems.map((it) => ({ ...it, underline: ulOv === 'on' }))
+        : lineItems;
       const measuredWidth = useInkSpacing
         ? Math.max(0, lineInkEndNorm * glyphScale)
         : Math.max(0, cursorX);
@@ -629,13 +751,14 @@ function wrapGlyphRunsForLine(
         fontMeta,
         lineAdvance,
         runs,
-        messiness: 0,
-        pressureVariation: 0,
+        messiness,
+        pressureVariation,
         inkColor,
         measuredWidth,
         availableWidth: maxWidth,
+        paragraph: resolvedParagraph.hasAnyOverride ? resolvedParagraph : undefined,
         glyphLine: {
-          items: lineItems,
+          items: styledItems,
           glyphScale,
           bulletIndent,
         },
@@ -885,6 +1008,8 @@ function wrapGlyphRunsForLine(
   if (wrappedLines.length === 0) {
     wrappedLines.push({
       sourceIndex: line.index,
+      sublineIndex: 0,
+      isLastSubline: true,
       blockType: 'blank',
       direction,
       isFirstSubline: true,
@@ -893,12 +1018,15 @@ function wrapGlyphRunsForLine(
       fontMeta,
       lineAdvance,
       runs: [],
-      messiness: 0,
-      pressureVariation: 0,
+      messiness,
+      pressureVariation,
       inkColor,
       measuredWidth: 0,
       availableWidth: maxWidth,
+      paragraph: resolvedParagraph.hasAnyOverride ? resolvedParagraph : undefined,
     });
+  } else {
+    wrappedLines[wrappedLines.length - 1].isLastSubline = true;
   }
 
   return wrappedLines;
@@ -924,10 +1052,17 @@ function wrapRunsForLine(
 
   const fontFamily = getActiveFontFamily(config, direction);
   const fontMeta = getFontMeta(fontFamily, direction);
+  const resolvedParagraph = resolveParagraph(
+    config,
+    blockSpacingOverrides,
+    line.blockType,
+    direction,
+    override
+  );
   const fontAdjustment = fontMeta?.scaleAdjustment ?? 1.0;
   const headingScale = HEADING_SIZE_SCALES[line.blockType] ?? 1.0;
   const inlineScale = line.inlineFontScale ?? 1.0;
-  const overrideSizeScale = override?.fontSizeMultiplier ?? 1.0;
+  const overrideSizeScale = resolvedParagraph.fontSizeMultiplier.value;
 
   const fontSize = Math.max(
     12,
@@ -955,7 +1090,7 @@ function wrapRunsForLine(
     override?.pressureVariation !== undefined
       ? override.pressureVariation
       : config.pressureVariation;
-  const inkColor = override?.inkColor ?? config.inkColor;
+  const inkColor = resolvedParagraph.inkColor.value;
 
   const useCompanion =
     direction === 'ltr' &&
@@ -964,7 +1099,11 @@ function wrapRunsForLine(
     Boolean(fontMeta?.companionFamily);
 
   const bulletIndent = line.blockType === 'bullet' ? Math.max(34, fontSize * 1.02) : 0;
-  const maxWidth = Math.max(220, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent);
+  const extraIndent = resolvedParagraph.hasAnyOverride
+    ? Math.max(0, resolvedParagraph.indentLeft.value) +
+      Math.max(0, resolvedParagraph.indentRight.value)
+    : 0;
+  const maxWidth = Math.max(180, LOGICAL_WIDTH - config.marginX * 2 - bulletIndent - extraIndent);
 
   if (line.blockType === 'blank' || line.runs.length === 0) {
     return [
@@ -1052,7 +1191,10 @@ function wrapRunsForLine(
       ctx.font = buildCanvasFont(fontFamily, fontSize, cssWeight, removed.italic);
       currentWidth -= ctx.measureText(removed.text).width;
     }
-    const merged = mergeWordTokensToRuns(currentTokens);
+    const merged = applyUnderlineOverride(
+      mergeWordTokensToRuns(currentTokens),
+      resolvedParagraph.underlineOverride.value
+    );
     if (merged.length > 0) {
       wrappedLines.push({
         sourceIndex: line.index,
@@ -1073,6 +1215,7 @@ function wrapRunsForLine(
         measuredWidth: Math.max(0, currentWidth),
         availableWidth: maxWidth,
         spacing: hasCustomRegularSpacing ? resolvedSpacing : undefined,
+        paragraph: resolvedParagraph.hasAnyOverride ? resolvedParagraph : undefined,
       });
     }
     currentTokens = [];
@@ -1139,6 +1282,8 @@ function wrapRunsForLine(
   if (wrappedLines.length === 0) {
     wrappedLines.push({
       sourceIndex: line.index,
+      sublineIndex: 0,
+      isLastSubline: true,
       blockType: 'blank',
       direction,
       isFirstSubline: true,
@@ -1152,7 +1297,10 @@ function wrapRunsForLine(
       inkColor,
       measuredWidth: 0,
       availableWidth: maxWidth,
+      paragraph: resolvedParagraph.hasAnyOverride ? resolvedParagraph : undefined,
     });
+  } else {
+    wrappedLines[wrappedLines.length - 1].isLastSubline = true;
   }
 
   return wrappedLines;
@@ -1270,7 +1418,10 @@ function paginateLines(
     for (let i = 0; i < visualLines.length; i++) {
       const vl = visualLines[i];
       const prevLine = currentPage.lines[currentPage.lines.length - 1]?.visualLine;
-      if (
+      if (vl.isFirstSubline && vl.paragraph && vl.paragraph.spaceBeforeRows.value > 0) {
+        row += vl.paragraph.spaceBeforeRows.value;
+        y = firstBaselineY + row * step;
+      } else if (
         vl.isFirstSubline &&
         vl.blockType.startsWith('h') &&
         prevLine &&
@@ -1309,6 +1460,9 @@ function paginateLines(
 
       currentPage.lines.push({ visualLine: vl, y });
       row += Math.max(1, Math.round(vl.lineAdvance / step));
+      if (vl.isLastSubline && vl.paragraph && vl.paragraph.spaceAfterRows.value > 0) {
+        row += vl.paragraph.spaceAfterRows.value;
+      }
       y = firstBaselineY + row * step;
     }
   }
@@ -1789,6 +1943,8 @@ interface UnderlineOptions {
   seed: number;
   isRtl?: boolean;
   alphaOverride?: number;
+  /** Optional per-line baseline curve offset in logical px so underlines follow slope/wave. */
+  baselineOffsetAt?: (x: number) => number;
 }
 
 /**
@@ -1834,13 +1990,24 @@ function drawOrganicUnderline(
   ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha.toFixed(3)})`;
   ctx.strokeStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha.toFixed(3)})`;
 
-  // Ruler-drawn crisp straight line (no wobble, tilt, overshoot, or exit taper)
+  // Ruler-drawn crisp straight line (still follows any per-line baseline slope/wave)
   if (opts.ruler) {
     ctx.lineWidth = baseWidth;
     ctx.lineCap = 'butt';
     ctx.beginPath();
-    ctx.moveTo(textStartX, baseLineY);
-    ctx.lineTo(textEndX, baseLineY);
+    if (opts.baselineOffsetAt) {
+      const rSteps = Math.max(8, Math.min(96, Math.ceil(spanLen / 6)));
+      for (let i = 0; i <= rSteps; i++) {
+        const t = i / rSteps;
+        const rx = textStartX + (textEndX - textStartX) * t;
+        const ry = baseLineY + opts.baselineOffsetAt(rx);
+        if (i === 0) ctx.moveTo(rx, ry);
+        else ctx.lineTo(rx, ry);
+      }
+    } else {
+      ctx.moveTo(textStartX, baseLineY);
+      ctx.lineTo(textEndX, baseLineY);
+    }
     ctx.stroke();
     ctx.restore();
     return;
@@ -1886,8 +2053,10 @@ function drawOrganicUnderline(
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
     const x = sX + (eX - sX) * t;
+    const curveY = opts.baselineOffsetAt ? opts.baselineOffsetAt(x) : 0;
     const y =
       baseLineY +
+      curveY +
       (t - 0.5) * tiltPx +
       Math.sin(t * Math.PI) * centerBow +
       Math.sin(t * Math.PI * 2 * freq1 + phase1) * amp1 +
@@ -2083,34 +2252,34 @@ function applyEdgeWear(
       }
       if (!isOuterEdge && !isNearEdge) continue;
 
-      // 3x3 neighborhood solid count & opposite-side bridge guard
+      // 3x3 neighborhood support & opposite-side bridge guard (calibrated so fine 4px strokes erode cleanly without breaking)
       let solid3 = 0;
-      if (aL >= 128) solid3++;
-      if (aR >= 128) solid3++;
-      if (aU >= 128) solid3++;
-      if (aD >= 128) solid3++;
-      if (aUL >= 128) solid3++;
-      if (aUR >= 128) solid3++;
-      if (aDL >= 128) solid3++;
-      if (aDR >= 128) solid3++;
+      if (aL >= 72) solid3++;
+      if (aR >= 72) solid3++;
+      if (aU >= 72) solid3++;
+      if (aD >= 72) solid3++;
+      if (aUL >= 72) solid3++;
+      if (aUR >= 72) solid3++;
+      if (aDL >= 72) solid3++;
+      if (aDR >= 72) solid3++;
 
       // Never erode thin tips or 1px necks
-      if (solid3 < 4) continue;
-      if ((aL < 110 && aR < 110) || (aU < 110 && aD < 110)) continue;
-      if (solid3 < 5 && ((aUL < 110 && aDR < 110) || (aUR < 110 && aDL < 110))) continue;
+      if (solid3 < 3) continue;
+      if ((aL < 48 && aR < 48) || (aU < 48 && aD < 48)) continue;
+      if (solid3 < 4 && ((aUL < 48 && aDR < 48) || (aUR < 48 && aDL < 48))) continue;
 
-      // 5x5 neighborhood solid count protects small dots, commas, and thin strokes
+      // 5x5 neighborhood solid count protects isolated dots and commas while allowing wear on 4px strokes
       let solid5 = 0;
       for (let dy = -2; dy <= 2; dy++) {
         const rOff = (y + dy) * w + x;
-        if (srcA[rOff - 2] >= 128) solid5++;
-        if (srcA[rOff - 1] >= 128) solid5++;
-        if (srcA[rOff] >= 128) solid5++;
-        if (srcA[rOff + 1] >= 128) solid5++;
-        if (srcA[rOff + 2] >= 128) solid5++;
+        if (srcA[rOff - 2] >= 72) solid5++;
+        if (srcA[rOff - 1] >= 72) solid5++;
+        if (srcA[rOff] >= 72) solid5++;
+        if (srcA[rOff + 1] >= 72) solid5++;
+        if (srcA[rOff + 2] >= 72) solid5++;
       }
-      if (isOuterEdge && solid5 <= 13) continue;
-      if (!isOuterEdge && (solid3 < 6 || solid5 <= 17)) continue;
+      if (isOuterEdge && solid5 <= 8) continue;
+      if (!isOuterEdge && (solid3 < 5 || solid5 <= 12)) continue;
 
       // Smooth logical-coordinate 2-octave noise so erosion matches between preview & export
       const lx = x * invScale;
@@ -2123,7 +2292,7 @@ function applyEdgeWear(
       const mask = rawMask > 1 ? 1 : rawMask;
 
       // Gradually soften erosion strength on smaller/thinner features
-      const supportScale = solid5 < 16 ? 0.45 : solid5 < 19 ? 0.78 : 1.0;
+      const supportScale = solid5 < 11 ? 0.52 : solid5 < 15 ? 0.78 : 1.0;
 
       if (isOuterEdge) {
         const erodeStrength = Math.min(0.92, mask * (0.34 + wear * 0.58) * supportScale);
@@ -2216,9 +2385,30 @@ function renderLtrVisualLine(
   const isMajorHeading = vl.blockType === 'h1' || vl.blockType === 'h2';
   const bulletIndent = vl.blockType === 'bullet' ? Math.max(34, vl.fontSize * 1.02) : 0;
 
-  // Natural per-line margin indent variance (±2.5px to ±7px)
+  // Natural per-line margin indent variance (±2.5px to ±7px) — untouched when no paragraph overrides set
+  let ltrSpaceCount = 0;
+  let ltrSpaceWidthSum = 0;
+  if (vl.paragraph) {
+    ctx.font = buildCanvasFont(vl.fontFamily, vl.fontSize, 400, false);
+    for (const run of vl.runs) {
+      for (const tok of run.text.split(/(\s+)/)) {
+        if (tok && /^\s+$/.test(tok)) {
+          ltrSpaceCount++;
+          ltrSpaceWidthSum += ctx.measureText(tok).width;
+        }
+      }
+    }
+  }
+  const avgLtrSpacePx = ltrSpaceCount > 0 ? ltrSpaceWidthSum / ltrSpaceCount : vl.fontSize * 0.28;
+  const ltrPlacement = vl.paragraph
+    ? computeParagraphPlacement(vl, config, bulletIndent, false, ltrSpaceCount, avgLtrSpacePx)
+    : null;
+  const ltrJustifyExtra = ltrPlacement?.justifyExtraPerSpace ?? 0;
+
   const marginJitter = (rng() * 2 - 1) * (2.5 + vl.messiness * 4.5);
-  const startX = config.marginX + bulletIndent + marginJitter;
+  const startX = ltrPlacement
+    ? ltrPlacement.startOffsetX
+    : config.marginX + bulletIndent + marginJitter;
   let cursorX = startX;
 
   const baselineDrift = createBaselineDriftFn(vl.messiness, rng);
@@ -2235,7 +2425,7 @@ function renderLtrVisualLine(
   if (vl.blockType === 'bullet' && vl.isFirstSubline) {
     drawBulletDot(
       ctx,
-      config.marginX + bulletIndent * 0.42 + marginJitter * 0.5,
+      ltrPlacement ? ltrPlacement.bulletX : config.marginX + bulletIndent * 0.42 + marginJitter * 0.5,
       baseY + baselineDrift(0),
       vl.fontSize,
       rgb,
@@ -2317,11 +2507,13 @@ function renderLtrVisualLine(
             deterministicSignedUnit(config.randomSeed, vl.sourceIndex, Math.max(0, wordIdCounter - 1), 0, 2311) *
             vl.spacing.wordGapVariation.value;
           const baseRef = Math.max(4, oWidthPx * vl.spacing.wordGapRatio.value);
-          cursorX += Math.max(spaceWidth * 0.45, spaceWidth + gapDelta + jitter * baseRef * 0.45);
+          cursorX +=
+            Math.max(spaceWidth * 0.45, spaceWidth + gapDelta + jitter * baseRef * 0.45) +
+            ltrJustifyExtra;
         } else {
           const spaceJitter = (rng() * 2 - 1) * (0.65 + vl.messiness * 1.75);
           const squeezedSpace = spaceWidth * (edgeFactor < 1 ? edgeFactor * 0.93 : 1);
-          cursorX += Math.max(spaceWidth * 0.68, squeezedSpace + spaceJitter);
+          cursorX += Math.max(spaceWidth * 0.68, squeezedSpace + spaceJitter) + ltrJustifyExtra;
         }
         continue;
       }
@@ -2639,8 +2831,29 @@ function renderRtlVisualLine(
   const isMajorHeading = vl.blockType === 'h1' || vl.blockType === 'h2';
   const bulletIndent = vl.blockType === 'bullet' ? Math.max(34, vl.fontSize * 1.02) : 0;
 
+  let rtlSpaceCount = 0;
+  let rtlSpaceWidthSum = 0;
+  if (vl.paragraph) {
+    ctx.font = buildCanvasFont(vl.fontFamily, vl.fontSize, 400, false);
+    for (const run of vl.runs) {
+      for (const tok of run.text.split(/(\s+)/)) {
+        if (tok && /^\s+$/.test(tok)) {
+          rtlSpaceCount++;
+          rtlSpaceWidthSum += ctx.measureText(tok).width;
+        }
+      }
+    }
+  }
+  const avgRtlSpacePx = rtlSpaceCount > 0 ? rtlSpaceWidthSum / rtlSpaceCount : vl.fontSize * 0.28;
+  const rtlPlacement = vl.paragraph
+    ? computeParagraphPlacement(vl, config, bulletIndent, true, rtlSpaceCount, avgRtlSpacePx)
+    : null;
+  const rtlJustifyExtra = rtlPlacement?.justifyExtraPerSpace ?? 0;
+
   const marginJitter = (rng() * 2 - 1) * (2.5 + vl.messiness * 4.5);
-  const rightEdge = LOGICAL_WIDTH - config.marginX - bulletIndent + marginJitter;
+  const rightEdge = rtlPlacement
+    ? rtlPlacement.startOffsetX
+    : LOGICAL_WIDTH - config.marginX - bulletIndent + marginJitter;
   const baselineDrift = createBaselineDriftFn(vl.messiness, rng);
   const pressureAt = createContinuousPressureModel(lineSeed);
   const inkSession = createGlyphInkSessionModel(lineSeed, {
@@ -2654,7 +2867,9 @@ function renderRtlVisualLine(
   if (vl.blockType === 'bullet' && vl.isFirstSubline) {
     drawBulletDot(
       ctx,
-      LOGICAL_WIDTH - config.marginX - bulletIndent * 0.42 + marginJitter * 0.5,
+      rtlPlacement
+        ? rtlPlacement.bulletX
+        : LOGICAL_WIDTH - config.marginX - bulletIndent * 0.42 + marginJitter * 0.5,
       baseY + baselineDrift(0),
       vl.fontSize,
       rgb,
@@ -2718,10 +2933,11 @@ function renderRtlVisualLine(
             deterministicSignedUnit(config.randomSeed, vl.sourceIndex, Math.max(0, wordIdCounter - 1), 0, 2311) *
             vl.spacing.wordGapVariation.value;
           const baseRef = Math.max(4, oWidthPx * vl.spacing.wordGapRatio.value);
-          cursorX -= Math.max(w * 0.45, w + gapDelta + jitter * baseRef * 0.45);
+          cursorX -=
+            Math.max(w * 0.45, w + gapDelta + jitter * baseRef * 0.45) + rtlJustifyExtra;
         } else {
           const spaceJitter = (rng() * 2 - 1) * (0.75 + vl.messiness * 1.85);
-          cursorX -= Math.max(w * 0.68, w * edgeFactor + spaceJitter);
+          cursorX -= Math.max(w * 0.68, w * edgeFactor + spaceJitter) + rtlJustifyExtra;
         }
         continue;
       }
@@ -3143,7 +3359,18 @@ function renderMyHandwritingVisualLine(
   const gl = vl.glyphLine;
   if (!gl) return;
 
-  const startX = config.marginX + gl.bulletIndent;
+  const mhSpaces = gl.items.filter((it) => it.kind === 'space');
+  const mhSpaceCount = mhSpaces.length;
+  const mhAvgSpacePx =
+    mhSpaceCount > 0
+      ? mhSpaces.reduce((acc, it) => acc + it.advance, 0) / mhSpaceCount
+      : vl.fontSize * 0.34;
+  const mhPlacement = vl.paragraph
+    ? computeParagraphPlacement(vl, config, gl.bulletIndent, false, mhSpaceCount, mhAvgSpacePx)
+    : null;
+  const mhJustifyExtra = mhPlacement?.justifyExtraPerSpace ?? 0;
+
+  const startX = mhPlacement ? mhPlacement.startOffsetX : config.marginX + gl.bulletIndent;
   const inkColor = vl.inkColor || config.inkColor;
   const inkRgb = hexToRgb(inkColor);
   const baseStrokeWidth = Math.max(
@@ -3170,14 +3397,37 @@ function renderMyHandwritingVisualLine(
   const fallbackIds = glyphData.fallbackIds;
   const reversedStrokes = glyphData.reversedStrokes;
   const strokeEdits = glyphData.strokeEdits;
+  const messiness = Math.max(0, Math.min(1, vl.messiness ?? 0));
+  const inkDensity = Math.max(0.45, Math.min(1, config.inkDensity ?? 0.9));
+  const letterInkVariation = Math.max(0, Math.min(1, config.letterInkVariation ?? 0));
+
+  // Per-line baseline drift: subtle seeded slope + gentle slow wave, clamped so lines never collide
+  const slopeAmt = Math.max(0, Math.min(1, config.myHandwritingLineSlope ?? 0));
+  const waveAmt = Math.max(0, Math.min(1, config.myHandwritingLineWave ?? 0));
+  const maxSafeDrift = Math.max(2, Math.min(14, (vl.lineAdvance - vl.fontSize * 0.72) * 0.42));
+  const lineDriftRng = createSeededRng((lineSeed * 2713 + 89) | 0);
+  const slopeDir = lineDriftRng() * 2 - 1;
+  const slopePx = slopeDir * slopeAmt * Math.min(11, maxSafeDrift * 0.85);
+  const wavePhase = lineDriftRng() * Math.PI * 2;
+  const waveCycles = 0.72 + lineDriftRng() * 0.65;
+  const waveAmpPx = waveAmt * Math.min(6.5, maxSafeDrift * 0.55);
+  const lineCurveY = (progress: number): number => {
+    if (slopeAmt <= 0.001 && waveAmt <= 0.001) return 0;
+    const p = Math.max(0, Math.min(1, progress));
+    const raw =
+      slopePx * (p - 0.5) +
+      waveAmpPx * Math.sin(p * Math.PI * 2 * waveCycles + wavePhase);
+    return Math.max(-maxSafeDrift, Math.min(maxSafeDrift, raw));
+  };
 
   if (vl.blockType === 'bullet' && vl.isFirstSubline) {
     ctx.save();
+    ctx.globalAlpha = inkDensity;
     ctx.fillStyle = inkColor;
     ctx.beginPath();
     ctx.arc(
-      config.marginX + gl.bulletIndent * 0.42,
-      baseY - vl.fontSize * 0.24,
+      mhPlacement ? mhPlacement.bulletX : config.marginX + gl.bulletIndent * 0.42,
+      baseY + lineCurveY(0) - vl.fontSize * 0.24,
       Math.max(2.1, vl.fontSize * 0.08),
       0,
       Math.PI * 2
@@ -3217,26 +3467,47 @@ function renderMyHandwritingVisualLine(
         seed: (lineSeed * 43 + underlineIdx * 997 + Math.round(uStart * 5)) | 0,
         isRtl: false,
         alphaOverride: 0.96,
+        baselineOffsetAt:
+          slopeAmt > 0.001 || waveAmt > 0.001
+            ? (x) => lineCurveY((x - startX) / Math.max(1, vl.availableWidth))
+            : undefined,
       }
     );
     underlineIdx++;
   };
 
-  // Smooth correlated per-word + per-glyph pressure variance model for My Handwriting
+  // Smooth correlated per-word + per-glyph pressure variance, ink density rhythm,
+  // and seeded messiness (small baseline drift & subtle slant) for My Handwriting
   const pressureRng = createSeededRng((lineSeed * 9176 + 523) | 0);
   const linePressureWave = createContinuousPressureModel(lineSeed + 1777);
+  const mhMessRng = createSeededRng((lineSeed * 4999 + 131) | 0);
+  const lineDriftFn = messiness > 0.001 ? createBaselineDriftFn(messiness, mhMessRng) : null;
+  const lineDriftScale = Math.min(1, messiness * 1.15);
+  const mhInkSession = createGlyphInkSessionModel(lineSeed + 331, {
+    isCursiveConnected: false,
+    pressureVariation: 0,
+  });
+
   let wordPressureShift = (pressureRng() * 2 - 1) * 0.6;
   let glyphPressureState = (pressureRng() * 2 - 1) * 0.4;
   let glyphIdxInLine = 0;
+  let mhWordId = 0;
+  let mhWordCharIdx = 0;
+  let justifyAccum = 0;
 
   for (const item of gl.items) {
     if (item.kind === 'space') {
       wordPressureShift = wordPressureShift * 0.4 + (pressureRng() * 2 - 1) * 0.72;
       wordPressureShift = Math.max(-1, Math.min(1, wordPressureShift));
+      mhWordId++;
+      mhWordCharIdx = 0;
+      justifyAccum += mhJustifyExtra;
     }
-    const penX = startX + item.x;
-    const itemLeft = item.inkLeftX !== undefined ? startX + item.inkLeftX : penX;
-    const itemRight = item.inkRightX !== undefined ? startX + item.inkRightX : penX + item.advance;
+    const penX = startX + item.x + justifyAccum;
+    const itemLeft = (item.inkLeftX !== undefined ? startX + item.inkLeftX : startX + item.x) + justifyAccum;
+    const itemRight =
+      (item.inkRightX !== undefined ? startX + item.inkRightX : startX + item.x + item.advance) +
+      justifyAccum;
 
     if (item.underline && item.kind !== 'space') {
       if (underlineStart === null) underlineStart = itemLeft;
@@ -3247,10 +3518,16 @@ function renderMyHandwritingVisualLine(
       underlineEnd = itemRight;
     }
 
+    const lineProgress = Math.max(
+      0,
+      Math.min(1, (item.x + justifyAccum) / Math.max(1, vl.availableWidth))
+    );
+    const curveOffsetY = lineCurveY(lineProgress);
+
     if (item.kind === 'missing') {
       ctx.save();
       const boxH = vl.fontSize * 0.68;
-      const boxY = baseY + item.wordOffsetY - boxH;
+      const boxY = baseY + item.wordOffsetY + curveOffsetY - boxH;
       ctx.strokeStyle = '#d97706';
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 2]);
@@ -3279,7 +3556,6 @@ function renderMyHandwritingVisualLine(
     // Apply correlated per-glyph / per-word pressure variance quantized to 0.05 steps for caching
     let effectivePressure = pressureStrength;
     if (pressureVariance > 0.005 && pressureStrength > 0.001) {
-      const lineProgress = Math.max(0, Math.min(1, item.x / Math.max(1, vl.availableWidth)));
       const slowWave = linePressureWave(lineProgress, (glyphIdxInLine % 7) / 6);
       glyphPressureState = glyphPressureState * 0.42 + (pressureRng() * 2 - 1) * 0.78;
       const combinedWave = Math.max(
@@ -3290,7 +3566,34 @@ function renderMyHandwritingVisualLine(
       const rawP = pressureStrength * (1 + combinedWave * amp) + combinedWave * pressureVariance * 0.14;
       effectivePressure = Math.max(0, Math.min(3, Math.round(rawP * 20) / 20));
     }
+
+    // Correlated letter-to-letter ink density variation scaled by inkDensity & letterInkVariation
+    const inkSample = mhInkSession.nextGlyph({
+      token: item.char,
+      lineProgress,
+      wordProgress: Math.min(1, (mhWordCharIdx % 6) / 5),
+      wordId: mhWordId,
+      isWordStart: mhWordCharIdx === 0,
+      isWordEnd: false,
+    });
+    const varRange = letterInkVariation * 0.44;
+    const headroom = varRange * 0.24;
+    const rawAlpha =
+      inkDensity -
+      headroom +
+      (inkSample.densityLevel >= 0
+        ? inkSample.densityLevel * varRange * 0.68
+        : inkSample.densityLevel * varRange * 0.92);
+    const glyphAlpha = Math.max(0.32, Math.min(1, rawAlpha));
+
+    // Seeded messiness: subtle baseline drift + small slant (exact 0 at 0% messiness)
+    const charDriftY = lineDriftFn
+      ? lineDriftFn(lineProgress) * lineDriftScale * 0.72 + (mhMessRng() * 2 - 1) * messiness * 1.65
+      : 0;
+    const charSlant = messiness > 0.001 ? (mhMessRng() * 2 - 1) * messiness * 0.085 : 0;
+
     glyphIdxInLine++;
+    mhWordCharIdx++;
 
     const processedCanvas = getCenterlineGlyphCanvas(
       item.glyph,
@@ -3310,11 +3613,27 @@ function renderMyHandwritingVisualLine(
 
     const sheetScale = item.sheet.commonScaleFactor * gl.glyphScale;
     const drawX = item.usesInkDrawX ? penX : penX + item.metrics.leftOffset * sheetScale;
-    const drawY = baseY + item.wordOffsetY - item.metrics.baselineY * sheetScale;
+    const totalBaselineY = baseY + item.wordOffsetY + curveOffsetY + charDriftY;
+    const drawY = totalBaselineY - item.metrics.baselineY * sheetScale;
     const drawW = item.glyph.width * sheetScale;
     const drawH = item.glyph.height * sheetScale;
 
-    ctx.drawImage(processedCanvas, drawX, drawY, drawW, drawH);
+    if (charSlant !== 0 || glyphAlpha < 0.999) {
+      ctx.save();
+      ctx.globalAlpha = glyphAlpha;
+      if (charSlant !== 0) {
+        const pivotX = drawX + drawW * 0.5;
+        const pivotY = totalBaselineY;
+        ctx.translate(pivotX, pivotY);
+        ctx.transform(1, 0, charSlant, 1, 0, 0);
+        ctx.drawImage(processedCanvas, drawX - pivotX, drawY - pivotY, drawW, drawH);
+      } else {
+        ctx.drawImage(processedCanvas, drawX, drawY, drawW, drawH);
+      }
+      ctx.restore();
+    } else {
+      ctx.drawImage(processedCanvas, drawX, drawY, drawW, drawH);
+    }
   }
 
   flushUnderline();
