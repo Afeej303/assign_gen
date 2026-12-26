@@ -1,27 +1,112 @@
+import { useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { INK_SWATCHES } from '../constants/fontsAndPresets';
 import type {
+  BlockSpacingOverrides,
   BlockType,
   DocumentLine,
   HandwritingConfig,
   LineOverride,
+  SpacingBlockType,
+  SpacingOverrides,
   TextDirection,
 } from '../types/handwriting';
+import {
+  SPACING_BLOCK_LABELS,
+  SPACING_BLOCK_TYPES,
+  hasAnySpacingKey,
+  normalizeSpacingBlockType,
+  resolveGlobalSpacing,
+  resolveSpacing,
+  type SpacingKey,
+  type SpacingSource,
+} from '../utils/spacingResolver';
 
 interface LinesPanelProps {
   lines: DocumentLine[];
   overrides: Record<number, LineOverride>;
+  blockSpacingOverrides: BlockSpacingOverrides;
   selectedLineIndex: number | null;
   config: HandwritingConfig;
   onSelectLine: (index: number) => void;
   onUpdateLineOverride: (index: number, patch: Partial<LineOverride>) => void;
   onResetLineOverride: (index: number) => void;
   onResetAllOverrides: () => void;
+  onUpdateBlockSpacing: (
+    blockType: SpacingBlockType,
+    patch: Partial<SpacingOverrides>
+  ) => void;
+  onResetBlockSpacing: (blockType: SpacingBlockType) => void;
   onBatchApply: (
     scope: 'all' | 'headings' | 'normal',
     override: LineOverride
   ) => void;
   onEditRawLine: (index: number, nextRawLine: string) => void;
+}
+
+interface SpacingControlDef {
+  key: SpacingKey;
+  id: string;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  format: (v: number) => string;
+}
+
+const SPACING_CONTROLS: SpacingControlDef[] = [
+  {
+    key: 'letterGap',
+    id: 'slider-lines-letter-gap',
+    label: 'Letter Gap',
+    min: 0.04,
+    max: 0.4,
+    step: 0.01,
+    format: (v) => `${v.toFixed(2)}×o`,
+  },
+  {
+    key: 'letterGapVariation',
+    id: 'slider-lines-letter-var',
+    label: 'Letter Gap Variation',
+    min: 0,
+    max: 0.8,
+    step: 0.02,
+    format: (v) => `±${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'wordGapRatio',
+    id: 'slider-lines-word-gap',
+    label: 'Word Gap',
+    min: 0.35,
+    max: 1.4,
+    step: 0.02,
+    format: (v) => `${v.toFixed(2)}×o`,
+  },
+  {
+    key: 'wordGapVariation',
+    id: 'slider-lines-word-var',
+    label: 'Word Gap Variation',
+    min: 0,
+    max: 0.8,
+    step: 0.02,
+    format: (v) => `±${Math.round(v * 100)}%`,
+  },
+];
+
+function formatSourceLabel(source: SpacingSource): string {
+  if (source === 'line') return 'Line';
+  if (source === 'block') return 'Block type';
+  return 'Global';
+}
+
+function sourceBadgeClass(source: SpacingSource): string {
+  if (source === 'line') {
+    return 'bg-[#1E3A8A]/10 text-[#1E3A8A] border-[#1E3A8A]/25';
+  }
+  if (source === 'block') {
+    return 'bg-[#0F766E]/10 text-[#0F766E] border-[#0F766E]/25';
+  }
+  return 'bg-[#F3F4F6] text-[#4B5563] border-[#D1D5DB]';
 }
 
 function formatBlockLabel(blockType: BlockType): string {
@@ -39,22 +124,30 @@ function hasCustomOverride(ov: LineOverride | undefined): boolean {
     ov.messiness !== undefined ||
     ov.pressureVariation !== undefined ||
     ov.inkColor !== undefined ||
-    (ov.direction !== undefined && ov.direction !== 'auto')
+    (ov.direction !== undefined && ov.direction !== 'auto') ||
+    hasAnySpacingKey(ov)
   );
 }
 
 export function LinesPanel({
   lines,
   overrides,
+  blockSpacingOverrides,
   selectedLineIndex,
   config,
   onSelectLine,
   onUpdateLineOverride,
   onResetLineOverride,
   onResetAllOverrides,
+  onUpdateBlockSpacing,
+  onResetBlockSpacing,
   onBatchApply,
   onEditRawLine,
 }: LinesPanelProps) {
+  const [spacingScope, setSpacingScope] = useState<'block' | 'line'>('block');
+  const [selectedBlockType, setSelectedBlockType] =
+    useState<SpacingBlockType>('paragraph');
+
   const activeIndex =
     selectedLineIndex !== null && selectedLineIndex < lines.length
       ? selectedLineIndex
@@ -67,6 +160,19 @@ export function LinesPanel({
     activeIndex !== null ? overrides[activeIndex] ?? {} : {};
 
   const overrideCount = Object.values(overrides).filter(hasCustomOverride).length;
+  const globalSpacing = resolveGlobalSpacing(config);
+  const selectedBlockSpacing = blockSpacingOverrides[selectedBlockType];
+  const resolvedLineSpacing = selectedLine
+    ? resolveSpacing(
+        config,
+        blockSpacingOverrides,
+        selectedLine.blockType,
+        selectedOverride
+      )
+    : null;
+  const selectedLineBlockNorm = selectedLine
+    ? normalizeSpacingBlockType(selectedLine.blockType)
+    : null;
 
   const effectiveSize = selectedOverride.fontSizeMultiplier ?? 1;
   const effectiveSpacing = selectedOverride.lineSpacingMultiplier ?? 1;
@@ -125,6 +231,9 @@ export function LinesPanel({
               }
               if (ov?.inkColor) {
                 summaryParts.push(ov.inkColor);
+              }
+              if (hasAnySpacingKey(ov)) {
+                summaryParts.push('spacing');
               }
 
               return (
@@ -238,6 +347,227 @@ export function LinesPanel({
                   placeholder="(Blank line)"
                   className="w-full px-3 py-2 text-xs text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#1E3A8A] focus:outline-none"
                 />
+              </div>
+
+              {/* Scoped Spacing Controls (Block type / Single line) */}
+              <div className="rounded-lg border border-[#E4E6EB] bg-white p-3 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold text-[#111827]">
+                      Spacing Controls
+                    </h4>
+                    <p className="text-[10px] text-[#6B7280]">
+                      Priority: line → block type → global
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-0.5 p-0.5 bg-[#EAECEF] rounded-md shrink-0">
+                    <button
+                      id="btn-spacing-scope-block"
+                      type="button"
+                      onClick={() => setSpacingScope('block')}
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        spacingScope === 'block'
+                          ? 'bg-white text-[#111827] shadow-xs'
+                          : 'text-[#4B5563] hover:text-[#111827]'
+                      }`}
+                    >
+                      Block type
+                    </button>
+                    <button
+                      id="btn-spacing-scope-line"
+                      type="button"
+                      onClick={() => setSpacingScope('line')}
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        spacingScope === 'line'
+                          ? 'bg-white text-[#111827] shadow-xs'
+                          : 'text-[#4B5563] hover:text-[#111827]'
+                      }`}
+                    >
+                      Single line
+                    </button>
+                  </div>
+                </div>
+
+                {spacingScope === 'block' ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {SPACING_BLOCK_TYPES.map((bt) => {
+                        const active = selectedBlockType === bt;
+                        const hasOv = hasAnySpacingKey(blockSpacingOverrides[bt]);
+                        return (
+                          <button
+                            key={bt}
+                            id={`btn-spacing-block-${bt}`}
+                            type="button"
+                            onClick={() => setSelectedBlockType(bt)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                                : 'bg-white text-[#374151] border-[#D1D5DB] hover:border-[#0F766E]'
+                            }`}
+                          >
+                            <span>{SPACING_BLOCK_LABELS[bt]}</span>
+                            {hasOv && (
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  active ? 'bg-white' : 'bg-[#0F766E]'
+                                }`}
+                                aria-label="customized"
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
+                      <span>
+                        Editing <strong className="text-[#111827]">{SPACING_BLOCK_LABELS[selectedBlockType]}</strong> block defaults
+                      </span>
+                      {hasAnySpacingKey(selectedBlockSpacing) && (
+                        <button
+                          id="btn-reset-block-spacing"
+                          type="button"
+                          onClick={() => onResetBlockSpacing(selectedBlockType)}
+                          className="text-[11px] font-medium text-[#0F766E] hover:underline cursor-pointer"
+                        >
+                          Reset block
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
+                      <span>
+                        Editing{' '}
+                        <strong className="text-[#111827] font-mono">
+                          Line {String(activeIndex + 1).padStart(2, '0')}
+                        </strong>{' '}
+                        ({formatBlockLabel(selectedLine.blockType)})
+                      </span>
+                      {hasAnySpacingKey(selectedOverride) && (
+                        <button
+                          id="btn-reset-line-spacing"
+                          type="button"
+                          onClick={() =>
+                            onUpdateLineOverride(activeIndex, {
+                              letterGap: undefined,
+                              letterGapVariation: undefined,
+                              wordGapRatio: undefined,
+                              wordGapVariation: undefined,
+                            })
+                          }
+                          className="text-[11px] font-medium text-[#1E3A8A] hover:underline cursor-pointer"
+                        >
+                          Reset line spacing
+                        </button>
+                      )}
+                    </div>
+                    {!selectedLineBlockNorm && (
+                      <p className="text-[10px] text-[#6B7280]">
+                        Block-type spacing overrides apply to H1, H2, H3, Paragraph, and Bullet. This line inherits from Global.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="space-y-3 pt-1">
+                  {SPACING_CONTROLS.map((ctrl) => {
+                    const isBlockScope = spacingScope === 'block';
+                    const blockOwnValue = selectedBlockSpacing?.[ctrl.key];
+                    const effectiveField = isBlockScope
+                      ? {
+                          value: blockOwnValue ?? globalSpacing[ctrl.key],
+                          source: (blockOwnValue !== undefined
+                            ? 'block'
+                            : 'global') as SpacingSource,
+                          canReset: blockOwnValue !== undefined,
+                          resetTargetLabel: 'global',
+                        }
+                      : {
+                          value: resolvedLineSpacing![ctrl.key].value,
+                          source: resolvedLineSpacing![ctrl.key].source,
+                          canReset: selectedOverride[ctrl.key] !== undefined,
+                          resetTargetLabel:
+                            resolvedLineSpacing![ctrl.key].parentSource === 'block'
+                              ? 'block type'
+                              : 'global',
+                        };
+
+                    return (
+                      <div key={ctrl.key} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <label
+                            htmlFor={ctrl.id}
+                            className="font-medium text-[#374151]"
+                          >
+                            {ctrl.label}
+                          </label>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              data-spacing-source={ctrl.key}
+                              className={`px-1.5 py-0.5 text-[10px] font-medium rounded border leading-none ${sourceBadgeClass(
+                                effectiveField.source
+                              )}`}
+                            >
+                              {formatSourceLabel(effectiveField.source)}
+                            </span>
+                            <span
+                              data-spacing-value={ctrl.key}
+                              className="font-mono tabular-nums text-[#111827] font-medium min-w-[42px] text-right"
+                            >
+                              {ctrl.format(effectiveField.value)}
+                            </span>
+                            {effectiveField.canReset && (
+                              <button
+                                id={`${ctrl.id}-reset`}
+                                type="button"
+                                title={`Reset to ${effectiveField.resetTargetLabel}`}
+                                onClick={() => {
+                                  if (isBlockScope) {
+                                    onUpdateBlockSpacing(selectedBlockType, {
+                                      [ctrl.key]: undefined,
+                                    });
+                                  } else {
+                                    onUpdateLineOverride(activeIndex, {
+                                      [ctrl.key]: undefined,
+                                    });
+                                  }
+                                }}
+                                className="text-[10px] text-[#6B7280] hover:text-[#111827] inline-flex items-center gap-0.5 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span className="sr-only">Reset</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <input
+                          id={ctrl.id}
+                          type="range"
+                          min={ctrl.min}
+                          max={ctrl.max}
+                          step={ctrl.step}
+                          value={effectiveField.value}
+                          onChange={(e) => {
+                            const nextVal = parseFloat(e.target.value);
+                            if (isBlockScope) {
+                              onUpdateBlockSpacing(selectedBlockType, {
+                                [ctrl.key]: nextVal,
+                              });
+                            } else {
+                              onUpdateLineOverride(activeIndex, {
+                                [ctrl.key]: nextVal,
+                              });
+                            }
+                          }}
+                          className="studio-slider"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Font Size Multiplier (0.5x - 3.0x) */}

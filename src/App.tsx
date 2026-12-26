@@ -42,11 +42,14 @@ import {
   saveStrokeEditsToStorage,
 } from './glyph-test/variantPicker';
 import type {
+  BlockSpacingOverrides,
   HandwritingConfig,
   InputMode,
   InspectorTab,
   LineOverride,
   RenderedPageMeta,
+  SpacingBlockType,
+  SpacingOverrides,
 } from './types/handwriting';
 import {
   EXPORT_DPI,
@@ -55,6 +58,11 @@ import {
 } from './utils/canvasRenderer';
 import { parseMarkdownToLines } from './utils/documentParser';
 import { exportPageToPng, exportPagesToPdf } from './utils/exportUtils';
+import {
+  cleanSpacingOverrides,
+  loadBlockSpacingFromStorage,
+  saveBlockSpacingToStorage,
+} from './utils/spacingResolver';
 
 const INSPECTOR_TABS: Array<{
   id: InspectorTab;
@@ -81,6 +89,8 @@ export default function App() {
   const [lineOverrides, setLineOverrides] = useState<
     Record<number, LineOverride>
   >({});
+  const [blockSpacingOverrides, setBlockSpacingOverrides] =
+    useState<BlockSpacingOverrides>(loadBlockSpacingFromStorage);
   const [selectedLineIndex, setSelectedLineIndex] = useState<number | null>(0);
 
   const [canvases, setCanvases] = useState<HTMLCanvasElement[]>([]);
@@ -217,6 +227,10 @@ export default function App() {
   useEffect(() => {
     saveStrokeEditsToStorage(glyphStrokeEdits);
   }, [glyphStrokeEdits]);
+
+  useEffect(() => {
+    saveBlockSpacingToStorage(blockSpacingOverrides);
+  }, [blockSpacingOverrides]);
 
   const handleToggleGlyphFallback = useCallback((glyphId: string) => {
     setGlyphFallbackList((prev) =>
@@ -380,6 +394,7 @@ export default function App() {
       const result = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
         targetDpi: PREVIEW_DPI,
         glyphData,
+        blockSpacingOverrides,
       });
       setCanvases(result.canvases);
       setPagesMeta(result.pagesMeta);
@@ -391,6 +406,7 @@ export default function App() {
   }, [
     parsedLines,
     lineOverrides,
+    blockSpacingOverrides,
     config,
     fontsVersion,
     hasText,
@@ -481,8 +497,22 @@ export default function App() {
     (index: number, patch: Partial<LineOverride>) => {
       setLineOverrides((prev) => {
         const current = prev[index] ?? {};
-        const next: LineOverride = { ...current, ...patch };
-        return { ...prev, [index]: next };
+        const merged: LineOverride = { ...current, ...patch };
+        // Delete keys explicitly set to undefined so unset values inherit and are never stored as copies
+        const cleaned: LineOverride = {};
+        (Object.keys(merged) as Array<keyof LineOverride>).forEach((k) => {
+          const val = merged[k];
+          if (val !== undefined) {
+            (cleaned as Record<string, unknown>)[k] = val;
+          }
+        });
+        const next = { ...prev };
+        if (Object.keys(cleaned).length === 0) {
+          delete next[index];
+        } else {
+          next[index] = cleaned;
+        }
+        return next;
       });
     },
     []
@@ -492,6 +522,32 @@ export default function App() {
     setLineOverrides((prev) => {
       const next = { ...prev };
       delete next[index];
+      return next;
+    });
+  }, []);
+
+  const handleUpdateBlockSpacing = useCallback(
+    (blockType: SpacingBlockType, patch: Partial<SpacingOverrides>) => {
+      setBlockSpacingOverrides((prev) => {
+        const current = prev[blockType] ?? {};
+        const merged: SpacingOverrides = { ...current, ...patch };
+        const cleaned = cleanSpacingOverrides(merged);
+        const next: BlockSpacingOverrides = { ...prev };
+        if (!cleaned) {
+          delete next[blockType];
+        } else {
+          next[blockType] = cleaned;
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleResetBlockSpacing = useCallback((blockType: SpacingBlockType) => {
+    setBlockSpacingOverrides((prev) => {
+      const next: BlockSpacingOverrides = { ...prev };
+      delete next[blockType];
       return next;
     });
   }, []);
@@ -559,6 +615,7 @@ export default function App() {
         const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
           targetDpi: EXPORT_DPI,
           glyphData,
+          blockSpacingOverrides,
         });
         exportPagesToPdf(hiRes.canvases, 'handwritten_assignment.pdf', {
           useScanCompression: config.scanEnabled,
@@ -576,7 +633,16 @@ export default function App() {
         setIsExportingPdf(false);
       }
     }, 30);
-  }, [hasText, usingMyHandwriting, glyphData, parsedLines, lineOverrides, config, showToast]);
+  }, [
+    hasText,
+    usingMyHandwriting,
+    glyphData,
+    parsedLines,
+    lineOverrides,
+    blockSpacingOverrides,
+    config,
+    showToast,
+  ]);
 
   const handleDownloadPng = useCallback(
     (pageIndex: number) => {
@@ -588,13 +654,23 @@ export default function App() {
       const hiRes = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
         targetDpi: EXPORT_DPI,
         glyphData,
+        blockSpacingOverrides,
       });
       const target = hiRes.canvases[pageIndex];
       if (!target) return;
       exportPageToPng(target, pageIndex + 1);
       showToast(`Saved 300 DPI handwritten_page_${pageIndex + 1}.png`);
     },
-    [hasText, usingMyHandwriting, glyphData, parsedLines, lineOverrides, config, showToast]
+    [
+      hasText,
+      usingMyHandwriting,
+      glyphData,
+      parsedLines,
+      lineOverrides,
+      blockSpacingOverrides,
+      config,
+      showToast,
+    ]
   );
 
   return (
@@ -791,11 +867,14 @@ export default function App() {
                 <LinesPanel
                   lines={parsedLines}
                   overrides={lineOverrides}
+                  blockSpacingOverrides={blockSpacingOverrides}
                   selectedLineIndex={selectedLineIndex}
                   config={config}
                   onSelectLine={setSelectedLineIndex}
                   onUpdateLineOverride={handleUpdateLineOverride}
                   onResetLineOverride={handleResetLineOverride}
+                  onUpdateBlockSpacing={handleUpdateBlockSpacing}
+                  onResetBlockSpacing={handleResetBlockSpacing}
                   onResetAllOverrides={handleResetAllOverrides}
                   onBatchApply={handleBatchApply}
                   onEditRawLine={handleEditRawLine}

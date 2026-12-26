@@ -29,7 +29,15 @@ import {
   splitArabicNonJoiningClusters,
   type ResolvedGlyphInkStyle,
 } from './inkDeposition';
+import {
+  deterministicSignedUnit,
+  hashLineWordSeed,
+  resolveGlobalSpacing,
+  resolveSpacing,
+  type ResolvedSpacing,
+} from './spacingResolver';
 import type {
+  BlockSpacingOverrides,
   BlockType,
   DocumentLine,
   FontOption,
@@ -251,6 +259,7 @@ interface GlyphVisualLineData {
 
 interface WrappedVisualLine {
   sourceIndex: number;
+  sublineIndex?: number;
   blockType: BlockType;
   direction: TextDirection;
   isFirstSubline: boolean;
@@ -266,6 +275,7 @@ interface WrappedVisualLine {
   inkColor: string;
   measuredWidth: number;
   availableWidth: number;
+  spacing?: ResolvedSpacing;
   glyphLine?: GlyphVisualLineData;
 }
 
@@ -337,7 +347,8 @@ function wrapGlyphRunsForLine(
   line: DocumentLine,
   override: LineOverride | undefined,
   config: HandwritingConfig,
-  glyphCtx: GlyphLayoutContext
+  glyphCtx: GlyphLayoutContext,
+  blockSpacingOverrides?: BlockSpacingOverrides
 ): WrappedVisualLine[] {
   const direction: TextDirection = 'ltr';
   const fontFamily = MY_HANDWRITING_FONT;
@@ -389,18 +400,26 @@ function wrapGlyphRunsForLine(
     Math.min(0.4, config.myHandwritingTaperLengthPct ?? DEFAULT_TAPER_LENGTH_PCT)
   );
 
+  // Resolve effective spacing: line override > block-type override > global Style default
+  const resolvedSpacing = resolveSpacing(
+    config,
+    blockSpacingOverrides,
+    line.blockType,
+    override
+  );
+
   // Ink-distance spacing parameters (relative to mean normalized "o" width)
   const targetLetterGapNorm =
-    Math.max(0.02, Math.min(0.45, config.myHandwritingLetterGap ?? 0.15)) * meanOWidthNorm;
+    Math.max(0.02, Math.min(0.45, resolvedSpacing.letterGap.value)) * meanOWidthNorm;
   const letterGapVariation = Math.max(
     0,
-    Math.min(0.8, config.myHandwritingLetterGapVariation ?? 0.2)
+    Math.min(0.8, resolvedSpacing.letterGapVariation.value)
   );
   const minLetterGapNorm = Math.max(3.5, targetLetterGapNorm * 0.42);
 
-  const wordGapVariation = Math.max(0, Math.min(0.8, config.myHandwritingWordGapVariation ?? 0.22));
+  const wordGapVariation = Math.max(0, Math.min(0.8, resolvedSpacing.wordGapVariation.value));
   const targetWordGapNorm =
-    Math.max(0.3, Math.min(1.5, config.myHandwritingWordGapRatio ?? 0.65)) * meanOWidthNorm;
+    Math.max(0.3, Math.min(1.5, resolvedSpacing.wordGapRatio.value)) * meanOWidthNorm;
   const minWordGapNorm = Math.max(targetLetterGapNorm * 2.2, meanOWidthNorm * 0.28);
 
   // Old metrics spacing parameters (preserved behind toggle for side-by-side comparison)
@@ -457,16 +476,23 @@ function wrapGlyphRunsForLine(
     }
   }
 
-  const measureLegacySpaceGap = (chars: CharEntry[]): number => {
+  // Per-line variant history so editing one line never shifts another line's variants or random draws
+  const lineLastVariantByChar = new Map<string, number>();
+
+  const measureLegacySpaceGap = (chars: CharEntry[], spaceIdx: number): number => {
     const unitCount = chars.reduce((sum, c) => sum + (c.char === '\t' ? 2.5 : 1), 0);
-    const jitter = (glyphCtx.rng() * 2 - 1) * wordGapVariation;
+    const jitter =
+      deterministicSignedUnit(config.randomSeed, line.index, spaceIdx, 0, 2311) *
+      wordGapVariation;
     const factor = Math.max(0.45, 1 + jitter);
     return baseSpacePx * unitCount * factor;
   };
 
-  const measureInkWordGapNorm = (chars: CharEntry[]): number => {
+  const measureInkWordGapNorm = (chars: CharEntry[], spaceIdx: number): number => {
     const unitCount = chars.reduce((sum, c) => sum + (c.char === '\t' ? 2.5 : 1), 0);
-    const jitter = (glyphCtx.rng() * 2 - 1) * wordGapVariation;
+    const jitter =
+      deterministicSignedUnit(config.randomSeed, line.index, spaceIdx, 0, 2311) *
+      wordGapVariation;
     return Math.max(minWordGapNorm * unitCount, targetWordGapNorm * unitCount * (1 + jitter));
   };
 
@@ -497,7 +523,8 @@ function wrapGlyphRunsForLine(
   };
 
   const measureNonSpaceChar = (
-    ch: string
+    ch: string,
+    wordRng: () => number
   ): {
     kind: 'glyph' | 'missing';
     advance: number;
@@ -510,10 +537,10 @@ function wrapGlyphRunsForLine(
     const picked = pickNonRepeatingVariant(
       ch,
       glyphCtx.variantMap,
-      glyphCtx.lastVariantByChar,
-      glyphCtx.rng
+      lineLastVariantByChar,
+      wordRng
     );
-    const tintSlot = Math.floor(glyphCtx.rng() * 4);
+    const tintSlot = Math.floor(wordRng() * 4);
     if (!picked) {
       glyphCtx.missingChars.add(ch);
       const missingW = manifest.commonCapHeightPx * 0.45;
@@ -593,6 +620,7 @@ function wrapGlyphRunsForLine(
         : Math.max(0, cursorX);
       wrappedLines.push({
         sourceIndex: line.index,
+        sublineIndex: wrappedLines.length,
         blockType: line.blockType,
         direction,
         isFirstSubline: wrappedLines.length === 0,
@@ -621,16 +649,19 @@ function wrapGlyphRunsForLine(
     pendingSpaceGapNorm = 0;
   };
 
+  let wordIdx = 0;
+  let spaceIdx = 0;
+
   for (const token of tokens) {
     if (token.isSpace) {
       if (lineItems.length === 0) continue;
       if (useInkSpacing) {
-        const gapNorm = measureInkWordGapNorm(token.chars);
+        const gapNorm = measureInkWordGapNorm(token.chars, spaceIdx++);
         pendingSpaceChars = pendingSpaceChars ? pendingSpaceChars.concat(token.chars) : [...token.chars];
         pendingSpaceGapNorm += gapNorm;
         continue;
       }
-      const gapWidth = measureLegacySpaceGap(token.chars);
+      const gapWidth = measureLegacySpaceGap(token.chars, spaceIdx++);
       if (cursorX + gapWidth > maxWidth) {
         flushLine();
         continue;
@@ -649,10 +680,12 @@ function wrapGlyphRunsForLine(
       continue;
     }
 
-    const wordOffsetY = (glyphCtx.rng() * 2 - 1) * maxWordBaselineOffset;
+    const curWordIdx = wordIdx++;
+    const wordRng = createGlyphRng(hashLineWordSeed(config.randomSeed, line.index, curWordIdx, 577));
+    const wordOffsetY = (wordRng() * 2 - 1) * maxWordBaselineOffset;
     const measured = token.chars.map((ce) => ({
       ce,
-      m: measureNonSpaceChar(ce.char),
+      m: measureNonSpaceChar(ce.char, wordRng),
     }));
 
     if (!useInkSpacing) {
@@ -716,7 +749,9 @@ function wrapGlyphRunsForLine(
       } else {
         const prevItem = measured[i - 1];
         const prevProf = prevItem.m.profile!;
-        const jitter = (glyphCtx.rng() * 2 - 1) * letterGapVariation;
+        const jitter =
+          deterministicSignedUnit(config.randomSeed, line.index, curWordIdx, i, 911) *
+          letterGapVariation;
         const desiredGapNorm = Math.max(minLetterGapNorm, targetLetterGapNorm * (1 + jitter));
         const delta = computePairInkAdvanceNorm(
           prevItem.ce.char,
@@ -747,7 +782,9 @@ function wrapGlyphRunsForLine(
         const prof = item.m.profile!;
         let drawXNorm = -prof.minInkX;
         if (prevPlaced) {
-          const jitter = (glyphCtx.rng() * 2 - 1) * letterGapVariation;
+          const jitter =
+            deterministicSignedUnit(config.randomSeed, line.index, curWordIdx, i, 911) *
+            letterGapVariation;
           const desiredGapNorm = Math.max(minLetterGapNorm, targetLetterGapNorm * (1 + jitter));
           drawXNorm =
             prevPlaced.drawXNorm +
@@ -873,7 +910,8 @@ function wrapRunsForLine(
   override: LineOverride | undefined,
   config: HandwritingConfig,
   penProfile: PenProfileSpec,
-  glyphCtx?: GlyphLayoutContext
+  glyphCtx?: GlyphLayoutContext,
+  blockSpacingOverrides?: BlockSpacingOverrides
 ): WrappedVisualLine[] {
   const direction: TextDirection =
     override?.direction && override.direction !== 'auto'
@@ -881,7 +919,7 @@ function wrapRunsForLine(
       : line.direction;
 
   if (glyphCtx && isMyHandwritingActive(config, direction)) {
-    return wrapGlyphRunsForLine(line, override, config, glyphCtx);
+    return wrapGlyphRunsForLine(line, override, config, glyphCtx, blockSpacingOverrides);
   }
 
   const fontFamily = getActiveFontFamily(config, direction);
@@ -949,6 +987,49 @@ function wrapRunsForLine(
     ];
   }
 
+  const resolvedSpacing = resolveSpacing(
+    config,
+    blockSpacingOverrides,
+    line.blockType,
+    override
+  );
+  const globalSpacing = resolveGlobalSpacing(config);
+  const hasCustomRegularSpacing = resolvedSpacing.hasAnyOverride;
+  const oWidthPx = fontSize * 0.45;
+  const isCursiveRegular =
+    direction === 'ltr' && CURSIVE_CONNECTED_FONTS.has(fontFamily);
+
+  const measureExtraWordWidth = (
+    text: string,
+    isWhitespace: boolean,
+    wIdx: number,
+    sIdx: number
+  ): number => {
+    if (!hasCustomRegularSpacing) return 0;
+    if (isWhitespace) {
+      const gapDelta = (resolvedSpacing.wordGapRatio.value - globalSpacing.wordGapRatio) * oWidthPx;
+      const jitter =
+        deterministicSignedUnit(config.randomSeed, line.index, sIdx, 0, 2311) *
+        resolvedSpacing.wordGapVariation.value;
+      const baseRef = Math.max(4, oWidthPx * resolvedSpacing.wordGapRatio.value);
+      return gapDelta + jitter * baseRef * 0.45;
+    }
+    if (direction !== 'ltr' || isCursiveRegular) return 0;
+    const chars = splitLatinGraphemes(text);
+    if (chars.length <= 1) return 0;
+    const baseDelta = (resolvedSpacing.letterGap.value - globalSpacing.letterGap) * oWidthPx;
+    const jitterAmp =
+      resolvedSpacing.letterGapVariation.value *
+      Math.max(1.2, resolvedSpacing.letterGap.value * oWidthPx * 0.7);
+    let extra = 0;
+    for (let gi = 0; gi < chars.length - 1; gi++) {
+      const jitter =
+        deterministicSignedUnit(config.randomSeed, line.index, wIdx, gi + 1, 911) * jitterAmp;
+      extra += baseDelta + jitter;
+    }
+    return extra;
+  };
+
   const tokens = tokenizeRunsToWords(line.runs);
   const wrappedLines: WrappedVisualLine[] = [];
   let currentTokens: StyledWordToken[] = [];
@@ -975,6 +1056,7 @@ function wrapRunsForLine(
     if (merged.length > 0) {
       wrappedLines.push({
         sourceIndex: line.index,
+        sublineIndex: wrappedLines.length,
         blockType: line.blockType,
         direction,
         isFirstSubline: wrappedLines.length === 0,
@@ -990,11 +1072,15 @@ function wrapRunsForLine(
         inkColor,
         measuredWidth: Math.max(0, currentWidth),
         availableWidth: maxWidth,
+        spacing: hasCustomRegularSpacing ? resolvedSpacing : undefined,
       });
     }
     currentTokens = [];
     currentWidth = 0;
   };
+
+  let regWordIdx = 0;
+  let regSpaceIdx = 0;
 
   for (const token of tokens) {
     const isWhitespace = /^\s+$/.test(token.text);
@@ -1011,7 +1097,13 @@ function wrapRunsForLine(
       isMajorHeading
     );
     ctx.font = buildCanvasFont(fontFamily, fontSize, cssWeight, token.italic);
-    const tokenWidth = ctx.measureText(token.text).width;
+    const curWIdx = isWhitespace ? 0 : regWordIdx++;
+    const curSIdx = isWhitespace ? regSpaceIdx++ : 0;
+    const rawTokenWidth = ctx.measureText(token.text).width;
+    const tokenWidth = Math.max(
+      isWhitespace ? rawTokenWidth * 0.45 : rawTokenWidth * 0.5,
+      rawTokenWidth + measureExtraWordWidth(token.text, isWhitespace, curWIdx, curSIdx)
+    );
 
     if (!isWhitespace && tokenWidth > maxWidth && currentTokens.length === 0) {
       let chunk = '';
@@ -1151,7 +1243,8 @@ function paginateLines(
   overrides: Record<number, LineOverride>,
   config: HandwritingConfig,
   penProfile: PenProfileSpec,
-  glyphCtx?: GlyphLayoutContext
+  glyphCtx?: GlyphLayoutContext,
+  blockSpacingOverrides?: BlockSpacingOverrides
 ): PaginatedPage[] {
   const { step, firstBaselineY } = getRuleGrid(config);
   const pages: PaginatedPage[] = [];
@@ -1164,7 +1257,15 @@ function paginateLines(
 
   for (const line of lines) {
     const override = overrides[line.index];
-    const visualLines = wrapRunsForLine(ctx, line, override, config, penProfile, glyphCtx);
+    const visualLines = wrapRunsForLine(
+      ctx,
+      line,
+      override,
+      config,
+      penProfile,
+      glyphCtx,
+      blockSpacingOverrides
+    );
 
     for (let i = 0; i < visualLines.length; i++) {
       const vl = visualLines[i];
@@ -2208,9 +2309,20 @@ function renderLtrVisualLine(
       if (/^\s+$/.test(token)) {
         ctx.font = primaryFont;
         const spaceWidth = ctx.measureText(token).width;
-        const spaceJitter = (rng() * 2 - 1) * (0.65 + vl.messiness * 1.75);
-        const squeezedSpace = spaceWidth * (edgeFactor < 1 ? edgeFactor * 0.93 : 1);
-        cursorX += Math.max(spaceWidth * 0.68, squeezedSpace + spaceJitter);
+        if (vl.spacing) {
+          const globalSp = resolveGlobalSpacing(config);
+          const oWidthPx = vl.fontSize * 0.45;
+          const gapDelta = (vl.spacing.wordGapRatio.value - globalSp.wordGapRatio) * oWidthPx;
+          const jitter =
+            deterministicSignedUnit(config.randomSeed, vl.sourceIndex, Math.max(0, wordIdCounter - 1), 0, 2311) *
+            vl.spacing.wordGapVariation.value;
+          const baseRef = Math.max(4, oWidthPx * vl.spacing.wordGapRatio.value);
+          cursorX += Math.max(spaceWidth * 0.45, spaceWidth + gapDelta + jitter * baseRef * 0.45);
+        } else {
+          const spaceJitter = (rng() * 2 - 1) * (0.65 + vl.messiness * 1.75);
+          const squeezedSpace = spaceWidth * (edgeFactor < 1 ? edgeFactor * 0.93 : 1);
+          cursorX += Math.max(spaceWidth * 0.68, squeezedSpace + spaceJitter);
+        }
         continue;
       }
 
@@ -2445,8 +2557,26 @@ function renderLtrVisualLine(
 
         ctx.restore();
 
-        const kerningDrift = (rng() * 2 - 1) * maxKernJitter;
-        cursorX += naturalAdvance * edgeFactor + kerningDrift;
+        if (vl.spacing && gi < graphemes.length - 1) {
+          const globalSp = resolveGlobalSpacing(config);
+          const oWidthPx = vl.fontSize * 0.45;
+          const baseDelta = (vl.spacing.letterGap.value - globalSp.letterGap) * oWidthPx;
+          const jitterAmp =
+            vl.spacing.letterGapVariation.value *
+            Math.max(1.2, vl.spacing.letterGap.value * oWidthPx * 0.7);
+          const jitter =
+            deterministicSignedUnit(
+              config.randomSeed,
+              vl.sourceIndex,
+              Math.max(0, wordIdCounter - 1),
+              gi + 1,
+              911
+            ) * jitterAmp;
+          cursorX += Math.max(naturalAdvance * 0.45, naturalAdvance + baseDelta + jitter);
+        } else {
+          const kerningDrift = (rng() * 2 - 1) * maxKernJitter;
+          cursorX += naturalAdvance * edgeFactor + kerningDrift;
+        }
       }
     }
 
@@ -2580,8 +2710,19 @@ function renderRtlVisualLine(
           : 1;
 
       if (/^\s+$/.test(word)) {
-        const spaceJitter = (rng() * 2 - 1) * (0.75 + vl.messiness * 1.85);
-        cursorX -= Math.max(w * 0.68, w * edgeFactor + spaceJitter);
+        if (vl.spacing) {
+          const globalSp = resolveGlobalSpacing(config);
+          const oWidthPx = vl.fontSize * 0.45;
+          const gapDelta = (vl.spacing.wordGapRatio.value - globalSp.wordGapRatio) * oWidthPx;
+          const jitter =
+            deterministicSignedUnit(config.randomSeed, vl.sourceIndex, Math.max(0, wordIdCounter - 1), 0, 2311) *
+            vl.spacing.wordGapVariation.value;
+          const baseRef = Math.max(4, oWidthPx * vl.spacing.wordGapRatio.value);
+          cursorX -= Math.max(w * 0.45, w + gapDelta + jitter * baseRef * 0.45);
+        } else {
+          const spaceJitter = (rng() * 2 - 1) * (0.75 + vl.messiness * 1.85);
+          cursorX -= Math.max(w * 0.68, w * edgeFactor + spaceJitter);
+        }
         continue;
       }
 
@@ -3184,6 +3325,8 @@ export interface RenderOptions {
   targetDpi?: 150 | 300;
   /** Optional loaded scanned PNG glyphs & saved metrics for "My Handwriting" */
   glyphData?: LoadedGlyphData | null;
+  /** Optional block-type spacing overrides from the Lines tab */
+  blockSpacingOverrides?: BlockSpacingOverrides;
 }
 
 export interface RenderResult {
@@ -3238,7 +3381,15 @@ export function renderDocumentToCanvases(
         }
       : undefined;
 
-  const paginated = paginateLines(measureCtx, lines, overrides, config, penProfile, glyphCtx);
+  const paginated = paginateLines(
+    measureCtx,
+    lines,
+    overrides,
+    config,
+    penProfile,
+    glyphCtx,
+    options.blockSpacingOverrides
+  );
 
   // Pass 1: Transparent offscreen ink layer with fine-tip stroke geometry & restrained micro-physics
   const inkLayers: HTMLCanvasElement[] = [];
@@ -3300,7 +3451,11 @@ export function renderDocumentToCanvases(
         continue;
       }
 
-      const lineSeed = config.randomSeed * 31337 + visualLine.sourceIndex * 997 + i * 53;
+      // Seed strictly per source line and subline index so editing one line never reshuffles other lines
+      const lineSeed =
+        config.randomSeed * 31337 +
+        visualLine.sourceIndex * 997 +
+        (visualLine.sublineIndex ?? 0) * 53;
       const lineRng = createSeededRng(lineSeed);
 
       if (visualLine.direction === 'rtl') {

@@ -41,7 +41,18 @@ export interface DocumentLine {
   rawLine: string;
 }
 
-export interface LineOverride {
+export type SpacingBlockType = 'h1' | 'h2' | 'h3' | 'paragraph' | 'bullet';
+
+export interface SpacingOverrides {
+  letterGap?: number; // target horizontal ink gap in "o"-width units (0.04 - 0.40)
+  letterGapVariation?: number; // 0 - 0.80 fractional variation per letter gap
+  wordGapRatio?: number; // target word gap in "o"-width units (0.30 - 1.50)
+  wordGapVariation?: number; // 0 - 0.80 fractional variation per word gap
+}
+
+export type BlockSpacingOverrides = Partial<Record<SpacingBlockType, SpacingOverrides>>;
+
+export interface LineOverride extends SpacingOverrides {
   fontSizeMultiplier?: number; // 0.5 - 3.0
   lineSpacingMultiplier?: number; // 0.5 - 4.0
   messiness?: number; // 0 - 1
