@@ -38,6 +38,7 @@ import {
   type ResolvedParagraph,
   type ResolvedSpacing,
 } from './spacingResolver';
+import { releaseCanvas } from './canvasDiagnostics';
 import type {
   BlockSpacingOverrides,
   BlockType,
@@ -2165,40 +2166,6 @@ function applyEdgeWear(
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
 
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const data = imgData.data;
-  const total = w * h;
-
-  // Copy alpha channel and find tight ink bounding box so empty margins are skipped
-  const srcA = new Uint8Array(total);
-  let minX = w;
-  let minY = h;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < h; y++) {
-    const rowPix = y * w;
-    let rowIdx = rowPix * 4 + 3;
-    for (let x = 0; x < w; x++) {
-      const a = data[rowIdx];
-      srcA[rowPix + x] = a;
-      if (a !== 0) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-      rowIdx += 4;
-    }
-  }
-
-  if (maxX < minX || maxY < minY) return;
-
-  const x0 = Math.max(2, minX);
-  const y0 = Math.max(2, minY);
-  const x1 = Math.min(w - 3, maxX);
-  const y1 = Math.min(h - 3, maxY);
-
   const invScale = 1 / renderScale;
   const salt1 = (pageSeed * 313 + 71) | 0;
   const salt2 = (pageSeed * 977 + 193) | 0;
@@ -2207,110 +2174,152 @@ function applyEdgeWear(
   const secondRimActive = wear > 0.32;
   const secondRimStrength = secondRimActive ? (wear - 0.32) / 0.68 : 0;
 
-  for (let y = y0; y <= y1; y++) {
-    const row = y * w;
-    const ly = y * invScale;
-    const rowUp = row - w;
-    const rowDn = row + w;
+  // Process in horizontal strips with 2px vertical halo so the 5x5 neighborhood
+  // stays mathematically identical while peak ImageData memory drops >10x.
+  const STRIP_H = 512;
+  const HALO = 2;
+  const xStart = 2;
+  const xEnd = w - 3;
 
-    for (let x = x0; x <= x1; x++) {
-      const p = row + x;
-      const a = srcA[p];
-      if (a === 0) continue;
+  for (let stripTop = 0; stripTop < h; stripTop += STRIP_H) {
+    const innerH = Math.min(STRIP_H, h - stripTop);
+    const readTop = Math.max(0, stripTop - HALO);
+    const readBot = Math.min(h, stripTop + innerH + HALO);
+    const readH = readBot - readTop;
 
-      const aL = srcA[p - 1];
-      const aR = srcA[p + 1];
-      const aU = srcA[rowUp + x];
-      const aD = srcA[rowDn + x];
-      const aUL = srcA[rowUp + x - 1];
-      const aUR = srcA[rowUp + x + 1];
-      const aDL = srcA[rowDn + x - 1];
-      const aDR = srcA[rowDn + x + 1];
+    const imgData = ctx.getImageData(0, readTop, w, readH);
+    const data = imgData.data;
 
-      // Fast skip for solid interior pixels not adjacent to any softer edge
-      let min8 = aL;
-      if (aR < min8) min8 = aR;
-      if (aU < min8) min8 = aU;
-      if (aD < min8) min8 = aD;
-      if (aUL < min8) min8 = aUL;
-      if (aUR < min8) min8 = aUR;
-      if (aDL < min8) min8 = aDL;
-      if (aDR < min8) min8 = aDR;
-
-      const isOuterEdge = min8 < a;
-      let isNearEdge = false;
-      if (!isOuterEdge && secondRimActive) {
-        // Check distance-2 ring to allow subtle uneven bite slightly past outer rim
-        if (
-          srcA[p - 2] < 160 ||
-          srcA[p + 2] < 160 ||
-          srcA[row - 2 * w + x] < 160 ||
-          srcA[row + 2 * w + x] < 160
-        ) {
-          isNearEdge = true;
-        }
+    let minYLocal = readH;
+    let maxYLocal = -1;
+    const srcA = new Uint8Array(w * readH);
+    for (let yRow = 0; yRow < readH; yRow++) {
+      const rowPix = yRow * w;
+      let rowIdx = rowPix * 4 + 3;
+      let rowHasInk = false;
+      for (let x = 0; x < w; x++) {
+        const a = data[rowIdx];
+        srcA[rowPix + x] = a;
+        if (a !== 0) rowHasInk = true;
+        rowIdx += 4;
       }
-      if (!isOuterEdge && !isNearEdge) continue;
-
-      // 3x3 neighborhood support & opposite-side bridge guard (calibrated so fine 4px strokes erode cleanly without breaking)
-      let solid3 = 0;
-      if (aL >= 72) solid3++;
-      if (aR >= 72) solid3++;
-      if (aU >= 72) solid3++;
-      if (aD >= 72) solid3++;
-      if (aUL >= 72) solid3++;
-      if (aUR >= 72) solid3++;
-      if (aDL >= 72) solid3++;
-      if (aDR >= 72) solid3++;
-
-      // Never erode thin tips or 1px necks
-      if (solid3 < 3) continue;
-      if ((aL < 48 && aR < 48) || (aU < 48 && aD < 48)) continue;
-      if (solid3 < 4 && ((aUL < 48 && aDR < 48) || (aUR < 48 && aDL < 48))) continue;
-
-      // 5x5 neighborhood solid count protects isolated dots and commas while allowing wear on 4px strokes
-      let solid5 = 0;
-      for (let dy = -2; dy <= 2; dy++) {
-        const rOff = (y + dy) * w + x;
-        if (srcA[rOff - 2] >= 72) solid5++;
-        if (srcA[rOff - 1] >= 72) solid5++;
-        if (srcA[rOff] >= 72) solid5++;
-        if (srcA[rOff + 1] >= 72) solid5++;
-        if (srcA[rOff + 2] >= 72) solid5++;
-      }
-      if (isOuterEdge && solid5 <= 8) continue;
-      if (!isOuterEdge && (solid3 < 5 || solid5 <= 12)) continue;
-
-      // Smooth logical-coordinate 2-octave noise so erosion matches between preview & export
-      const lx = x * invScale;
-      const nCoarse = edgeWearNoise2D(lx * 0.52, ly * 0.52, salt1);
-      const nFine = edgeWearNoise2D(lx * 1.45, ly * 1.45, salt2);
-      const n = nCoarse * 0.68 + nFine * 0.32;
-
-      const rawMask = (n - threshold) * 2.55;
-      if (rawMask <= 0) continue;
-      const mask = rawMask > 1 ? 1 : rawMask;
-
-      // Gradually soften erosion strength on smaller/thinner features
-      const supportScale = solid5 < 11 ? 0.52 : solid5 < 15 ? 0.78 : 1.0;
-
-      if (isOuterEdge) {
-        const erodeStrength = Math.min(0.92, mask * (0.34 + wear * 0.58) * supportScale);
-        const targetA = min8 * 0.35;
-        const newA = Math.round(a - (a - targetA) * erodeStrength);
-        data[p * 4 + 3] = newA < 0 ? 0 : newA;
-      } else if (isNearEdge) {
-        // Gentle secondary nibble strictly on thick strokes at higher Edge Wear
-        const innerMask = Math.max(0, (n - (threshold + 0.14)) * 2.7);
-        if (innerMask <= 0) continue;
-        const erodeStrength = Math.min(0.55, innerMask * secondRimStrength * 0.46);
-        const newA = Math.round(a * (1 - erodeStrength));
-        data[p * 4 + 3] = newA < 0 ? 0 : newA;
+      if (rowHasInk) {
+        if (yRow < minYLocal) minYLocal = yRow;
+        if (yRow > maxYLocal) maxYLocal = yRow;
       }
     }
-  }
 
-  ctx.putImageData(imgData, 0, 0);
+    if (maxYLocal < minYLocal) continue;
+
+    const innerStartLocal = stripTop - readTop;
+    const innerEndLocal = innerStartLocal + innerH - 1;
+    const y0 = Math.max(HALO, innerStartLocal, minYLocal - HALO);
+    const y1 = Math.min(readH - 1 - HALO, innerEndLocal, maxYLocal + HALO);
+    if (y1 < y0) continue;
+
+    let modified = false;
+    for (let yLocal = y0; yLocal <= y1; yLocal++) {
+      const absY = readTop + yLocal;
+      const row = yLocal * w;
+      const ly = absY * invScale;
+      const rowUp = row - w;
+      const rowDn = row + w;
+
+      for (let x = xStart; x <= xEnd; x++) {
+        const p = row + x;
+        const a = srcA[p];
+        if (a === 0) continue;
+
+        const aL = srcA[p - 1];
+        const aR = srcA[p + 1];
+        const aU = srcA[rowUp + x];
+        const aD = srcA[rowDn + x];
+        const aUL = srcA[rowUp + x - 1];
+        const aUR = srcA[rowUp + x + 1];
+        const aDL = srcA[rowDn + x - 1];
+        const aDR = srcA[rowDn + x + 1];
+
+        let min8 = aL;
+        if (aR < min8) min8 = aR;
+        if (aU < min8) min8 = aU;
+        if (aD < min8) min8 = aD;
+        if (aUL < min8) min8 = aUL;
+        if (aUR < min8) min8 = aUR;
+        if (aDL < min8) min8 = aDL;
+        if (aDR < min8) min8 = aDR;
+
+        const isOuterEdge = min8 < a;
+        let isNearEdge = false;
+        if (!isOuterEdge && secondRimActive) {
+          if (
+            srcA[p - 2] < 160 ||
+            srcA[p + 2] < 160 ||
+            srcA[row - 2 * w + x] < 160 ||
+            srcA[row + 2 * w + x] < 160
+          ) {
+            isNearEdge = true;
+          }
+        }
+        if (!isOuterEdge && !isNearEdge) continue;
+
+        let solid3 = 0;
+        if (aL >= 72) solid3++;
+        if (aR >= 72) solid3++;
+        if (aU >= 72) solid3++;
+        if (aD >= 72) solid3++;
+        if (aUL >= 72) solid3++;
+        if (aUR >= 72) solid3++;
+        if (aDL >= 72) solid3++;
+        if (aDR >= 72) solid3++;
+
+        if (solid3 < 3) continue;
+        if ((aL < 48 && aR < 48) || (aU < 48 && aD < 48)) continue;
+        if (solid3 < 4 && ((aUL < 48 && aDR < 48) || (aUR < 48 && aDL < 48))) continue;
+
+        let solid5 = 0;
+        for (let dy = -2; dy <= 2; dy++) {
+          const rOff = (yLocal + dy) * w + x;
+          if (srcA[rOff - 2] >= 72) solid5++;
+          if (srcA[rOff - 1] >= 72) solid5++;
+          if (srcA[rOff] >= 72) solid5++;
+          if (srcA[rOff + 1] >= 72) solid5++;
+          if (srcA[rOff + 2] >= 72) solid5++;
+        }
+        if (isOuterEdge && solid5 <= 8) continue;
+        if (!isOuterEdge && (solid3 < 5 || solid5 <= 12)) continue;
+
+        const lx = x * invScale;
+        const nCoarse = edgeWearNoise2D(lx * 0.52, ly * 0.52, salt1);
+        const nFine = edgeWearNoise2D(lx * 1.45, ly * 1.45, salt2);
+        const n = nCoarse * 0.68 + nFine * 0.32;
+
+        const rawMask = (n - threshold) * 2.55;
+        if (rawMask <= 0) continue;
+        const mask = rawMask > 1 ? 1 : rawMask;
+
+        const supportScale = solid5 < 11 ? 0.52 : solid5 < 15 ? 0.78 : 1.0;
+
+        if (isOuterEdge) {
+          const erodeStrength = Math.min(0.92, mask * (0.34 + wear * 0.58) * supportScale);
+          const targetA = min8 * 0.35;
+          const newA = Math.round(a - (a - targetA) * erodeStrength);
+          data[p * 4 + 3] = newA < 0 ? 0 : newA;
+          modified = true;
+        } else if (isNearEdge) {
+          const innerMask = Math.max(0, (n - (threshold + 0.14)) * 2.7);
+          if (innerMask <= 0) continue;
+          const erodeStrength = Math.min(0.55, innerMask * secondRimStrength * 0.46);
+          const newA = Math.round(a * (1 - erodeStrength));
+          data[p * 4 + 3] = newA < 0 ? 0 : newA;
+          modified = true;
+        }
+      }
+    }
+
+    if (modified) {
+      ctx.putImageData(imgData, 0, readTop, 0, innerStartLocal, w, innerH);
+    }
+  }
 }
 
 function drawBulletDot(
@@ -3153,6 +3162,7 @@ function drawReverseBleedThrough(
   ctx.globalAlpha = 0.014 + intensity * 0.032;
   ctx.drawImage(blurCanvas, 0, 0, pageWidth, pageHeight);
   ctx.restore();
+  releaseCanvas(blurCanvas);
 }
 
 function downscaleCanvas(
@@ -3192,10 +3202,13 @@ function applyScannedPostProcess(
   const pageWidth = sourceCanvas.width;
   const pageHeight = sourceCanvas.height;
   const rng = createSeededRng(pageSeed + 9973);
+  const colorShiftEarly = Math.max(0, Math.min(1, config.scanColorShift ?? 0.26));
+  const needsScanPixelRead =
+    config.scanNoise > 0.01 || config.scanContrast > 0.01 || colorShiftEarly > 0.01;
   const out = document.createElement('canvas');
   out.width = pageWidth;
   out.height = pageHeight;
-  const ctx = out.getContext('2d');
+  const ctx = out.getContext('2d', needsScanPixelRead ? { willReadFrequently: true } : undefined);
   if (!ctx) return sourceCanvas;
 
   ctx.fillStyle = '#E4E2DC';
@@ -3261,8 +3274,6 @@ function applyScannedPostProcess(
   //    subtle scanner color shift (warm/cool sensor cast), and contrast boost
   const colorShift = Math.max(0, Math.min(1, config.scanColorShift ?? 0.26));
   if (config.scanNoise > 0.01 || config.scanContrast > 0.01 || colorShift > 0.01) {
-    const imgData = ctx.getImageData(0, 0, pageWidth, pageHeight);
-    const data = imgData.data;
     const noiseAmp = config.scanNoise * 22;
     const contrastFactor = 1 + config.scanContrast * 0.52;
 
@@ -3279,47 +3290,56 @@ function applyScannedPostProcess(
     const invH = 1 / Math.max(1, pageHeight);
     const seedSalt = (pageSeed * 747796405 + 2891336453) | 0;
 
-    for (let y = 0; y < pageHeight; y++) {
-      const ly = (y * invScale) | 0;
-      const yf = y * invH;
-      const rowShiftR = shiftBaseR + driftR * yf;
-      const rowShiftG = shiftBaseG;
-      const rowShiftB = shiftBaseB + driftB * yf;
-      const rowSeed = (Math.imul(ly + 17, 374761393) ^ seedSalt) | 0;
-      const rowOffset = y * pageWidth * 4;
+    // Process in horizontal strips so peak ImageData buffer stays ~6 MiB instead of 50-75 MiB
+    const STRIP_H = 512;
+    for (let stripY = 0; stripY < pageHeight; stripY += STRIP_H) {
+      const stripH = Math.min(STRIP_H, pageHeight - stripY);
+      const imgData = ctx.getImageData(0, stripY, pageWidth, stripH);
+      const data = imgData.data;
 
-      for (let x = 0; x < pageWidth; x++) {
-        const px = rowOffset + x * 4;
-        let grain = 0;
-        if (noiseAmp > 0.1) {
-          const lx = (x * invScale) | 0;
-          let h = (Math.imul(lx + 11, 668265263) ^ rowSeed) | 0;
-          h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
-          h = h ^ (h >>> 16);
-          grain = ((h >>> 0) / 4294967295 - 0.5) * noiseAmp;
+      for (let localY = 0; localY < stripH; localY++) {
+        const y = stripY + localY;
+        const ly = (y * invScale) | 0;
+        const yf = y * invH;
+        const rowShiftR = shiftBaseR + driftR * yf;
+        const rowShiftG = shiftBaseG;
+        const rowShiftB = shiftBaseB + driftB * yf;
+        const rowSeed = (Math.imul(ly + 17, 374761393) ^ seedSalt) | 0;
+        const rowOffset = localY * pageWidth * 4;
+
+        for (let x = 0; x < pageWidth; x++) {
+          const px = rowOffset + x * 4;
+          let grain = 0;
+          if (noiseAmp > 0.1) {
+            const lx = (x * invScale) | 0;
+            let h = (Math.imul(lx + 11, 668265263) ^ rowSeed) | 0;
+            h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
+            h = h ^ (h >>> 16);
+            grain = ((h >>> 0) / 4294967295 - 0.5) * noiseAmp;
+          }
+
+          let r = data[px];
+          let g = data[px + 1];
+          let b = data[px + 2];
+
+          if (config.scanContrast > 0.01) {
+            r = (r - 128) * contrastFactor + 128;
+            g = (g - 128) * contrastFactor + 128;
+            b = (b - 128) * contrastFactor + 128;
+          }
+
+          r += grain + rowShiftR;
+          g += grain + rowShiftG;
+          b += grain + rowShiftB;
+
+          data[px] = r < 0 ? 0 : r > 255 ? 255 : r;
+          data[px + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+          data[px + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
         }
-
-        let r = data[px];
-        let g = data[px + 1];
-        let b = data[px + 2];
-
-        if (config.scanContrast > 0.01) {
-          r = (r - 128) * contrastFactor + 128;
-          g = (g - 128) * contrastFactor + 128;
-          b = (b - 128) * contrastFactor + 128;
-        }
-
-        r += grain + rowShiftR;
-        g += grain + rowShiftG;
-        b += grain + rowShiftB;
-
-        data[px] = r < 0 ? 0 : r > 255 ? 255 : r;
-        data[px + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
-        data[px + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
       }
-    }
 
-    ctx.putImageData(imgData, 0, 0);
+      ctx.putImageData(imgData, 0, stripY);
+    }
   }
 
   // 4. Radial edge vignette over final composited page
@@ -3665,14 +3685,17 @@ export function renderDocumentToCanvases(
   const outputWidth = Math.round(LOGICAL_WIDTH * outputScale);
   const outputHeight = Math.round(LOGICAL_HEIGHT * outputScale);
 
-  // Render internally at higher resolution and downscale so ink edges are crisply anti-aliased:
-  // - When Edge Wear is 0%: exact existing 2.0× (preview) / 1.5× (export)
-  // - When Edge Wear > 0%: render at exact 3.0× logical resolution (3720×5262) for BOTH
-  //   preview and export so uneven edge erosion runs at 3× before downscaling and matches identically
+  // Internal canvas scaling:
+  // - Preview (150 DPI): 2.0× (2480×3508 = 8.70 MP) both with and without Edge Wear —
+  //   halves memory vs 3.0× while preserving fine Edge Wear erosion detail.
+  // - Export (300 DPI): 2.5× (3100×4385 = 13.59 MP) — strictly under the 16 MP browser
+  //   canvas ceiling while retaining crisp supersampled anti-aliasing & Edge Wear.
   const useEdgeWear = (config.edgeWear ?? 0) > 0.001;
-  const renderScale = useEdgeWear
-    ? 3.0
-    : outputScale * (targetDpi === PREVIEW_DPI ? 2.0 : 1.5);
+  const MAX_INTERNAL_EXPORT_SCALE = 2.5;
+  const renderScale =
+    targetDpi === PREVIEW_DPI
+      ? 2.0
+      : Math.min(MAX_INTERNAL_EXPORT_SCALE, useEdgeWear ? 2.5 : outputScale * 1.5);
   const pageWidth = Math.round(LOGICAL_WIDTH * renderScale);
   const pageHeight = Math.round(LOGICAL_HEIGHT * renderScale);
 
@@ -3711,19 +3734,18 @@ export function renderDocumentToCanvases(
   );
 
   // Pass 1: Transparent offscreen ink layer with fine-tip stroke geometry & restrained micro-physics
-  const inkLayers: HTMLCanvasElement[] = [];
+  const inkLayers: Array<HTMLCanvasElement | null> = [];
   const glyphInkLayers: Array<HTMLCanvasElement | null> = [];
   const lineIndexSets: number[][] = [];
+  const needsInkDeposition =
+    config.edgeRoughness > 0.01 ||
+    config.pressureVariation > 0.01 ||
+    config.inkFlowVariation > 0.01 ||
+    config.inkAccumulation > 0.01 ||
+    config.terminalVariation > 0.01 ||
+    config.paperGrain > 0.01;
 
   paginated.forEach((page, pageIdx) => {
-    const inkCanvas = document.createElement('canvas');
-    inkCanvas.width = pageWidth;
-    inkCanvas.height = pageHeight;
-    const inkCtx = inkCanvas.getContext('2d');
-    if (!inkCtx) return;
-
-    inkCtx.scale(renderScale, renderScale);
-
     const lineSet = new Set<number>();
     const hasGlyphLines = page.lines.some((pl) => Boolean(pl.visualLine.glyphLine));
     const hasNonGlyphLtr = page.lines.some(
@@ -3735,7 +3757,24 @@ export function renderDocumentToCanvases(
     const hasRtlLines = page.lines.some(
       (pl) => pl.visualLine.blockType !== 'blank' && pl.visualLine.direction === 'rtl'
     );
+    const needsInkCanvas = hasRtlLines || hasNonGlyphLtr;
     const useLatinTexture = config.latinInkTexture && hasNonGlyphLtr;
+
+    let inkCanvas: HTMLCanvasElement | null = null;
+    let inkCtx: CanvasRenderingContext2D | null = null;
+    if (needsInkCanvas) {
+      inkCanvas = document.createElement('canvas');
+      inkCanvas.width = pageWidth;
+      inkCanvas.height = pageHeight;
+      inkCtx = inkCanvas.getContext(
+        '2d',
+        needsInkDeposition || useEdgeWear ? { willReadFrequently: true } : undefined
+      );
+      if (inkCtx) {
+        inkCtx.scale(renderScale, renderScale);
+      }
+    }
+
     let latinCanvas: HTMLCanvasElement | null = null;
     let latinCtx: CanvasRenderingContext2D | null = null;
     let glyphCanvas: HTMLCanvasElement | null = null;
@@ -3745,7 +3784,7 @@ export function renderDocumentToCanvases(
       latinCanvas = document.createElement('canvas');
       latinCanvas.width = pageWidth;
       latinCanvas.height = pageHeight;
-      latinCtx = latinCanvas.getContext('2d');
+      latinCtx = latinCanvas.getContext('2d', { willReadFrequently: true });
       if (latinCtx) {
         latinCtx.scale(renderScale, renderScale);
       }
@@ -3755,7 +3794,10 @@ export function renderDocumentToCanvases(
       glyphCanvas = document.createElement('canvas');
       glyphCanvas.width = pageWidth;
       glyphCanvas.height = pageHeight;
-      glyphLayerCtx = glyphCanvas.getContext('2d');
+      glyphLayerCtx = glyphCanvas.getContext(
+        '2d',
+        useEdgeWear ? { willReadFrequently: true } : undefined
+      );
       if (glyphLayerCtx) {
         glyphLayerCtx.scale(renderScale, renderScale);
       }
@@ -3777,7 +3819,7 @@ export function renderDocumentToCanvases(
         (visualLine.sublineIndex ?? 0) * 53;
       const lineRng = createSeededRng(lineSeed);
 
-      if (visualLine.direction === 'rtl') {
+      if (visualLine.direction === 'rtl' && inkCtx) {
         renderRtlVisualLine(inkCtx, visualLine, y, config, penProfile, lineSeed, lineRng);
       } else if (visualLine.glyphLine && glyphLayerCtx && glyphData) {
         renderMyHandwritingVisualLine(
@@ -3789,9 +3831,9 @@ export function renderDocumentToCanvases(
           glyphData,
           lineSeed
         );
-      } else {
+      } else if (latinCtx ?? inkCtx) {
         renderLtrVisualLine(
-          latinCtx ?? inkCtx,
+          (latinCtx ?? inkCtx)!,
           visualLine,
           y,
           config,
@@ -3809,20 +3851,15 @@ export function renderDocumentToCanvases(
         renderScale,
         pageSeed,
       });
-      inkCtx.save();
-      inkCtx.setTransform(1, 0, 0, 1, 0, 0);
-      inkCtx.drawImage(latinCanvas, 0, 0);
-      inkCtx.restore();
+      if (inkCtx) {
+        inkCtx.save();
+        inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+        inkCtx.drawImage(latinCanvas, 0, 0);
+        inkCtx.restore();
+      }
+      releaseCanvas(latinCanvas);
     }
-    if (
-      (hasRtlLines || hasNonGlyphLtr) &&
-      (config.edgeRoughness > 0.01 ||
-        config.pressureVariation > 0.01 ||
-        config.inkFlowVariation > 0.01 ||
-        config.inkAccumulation > 0.01 ||
-        config.terminalVariation > 0.01 ||
-        config.paperGrain > 0.01)
-    ) {
+    if (inkCanvas && needsInkCanvas && needsInkDeposition) {
       applyStrokeAwareInkDeposition(inkCanvas, {
         edgeRoughness: config.edgeRoughness,
         pressureVariation: config.pressureVariation,
@@ -3838,7 +3875,9 @@ export function renderDocumentToCanvases(
     }
 
     if (useEdgeWear) {
-      applyEdgeWear(inkCanvas, config.edgeWear, renderScale, pageSeed);
+      if (inkCanvas) {
+        applyEdgeWear(inkCanvas, config.edgeWear, renderScale, pageSeed);
+      }
       if (glyphCanvas) {
         applyEdgeWear(glyphCanvas, config.edgeWear, renderScale, pageSeed + 17);
       }
@@ -3848,6 +3887,8 @@ export function renderDocumentToCanvases(
     glyphInkLayers.push(glyphCanvas);
     lineIndexSets.push(Array.from(lineSet));
   });
+
+  releaseCanvas(measureCanvas);
 
   // Pass 2: Composite paper grain + ruling + bleed-through + multiplied ink + spine lighting + optional scan
   const canvases: HTMLCanvasElement[] = [];
@@ -3895,6 +3936,8 @@ export function renderDocumentToCanvases(
       ctx.globalCompositeOperation = 'source-over';
       ctx.drawImage(glyphCanvas, 0, 0);
       ctx.restore();
+      releaseCanvas(glyphCanvas);
+      glyphInkLayers[pageIdx] = null;
     }
 
     ctx.save();
@@ -3905,9 +3948,15 @@ export function renderDocumentToCanvases(
     const postProcessed = config.scanEnabled
       ? applyScannedPostProcess(sheetCanvas, config, renderScale, pageSeed)
       : sheetCanvas;
+    if (postProcessed !== sheetCanvas) {
+      releaseCanvas(sheetCanvas);
+    }
 
     // Downscale from supersampled internal canvas to target output resolution for crisp AA edges
     const finalCanvas = downscaleCanvas(postProcessed, outputWidth, outputHeight);
+    if (finalCanvas !== postProcessed) {
+      releaseCanvas(postProcessed);
+    }
 
     canvases.push(finalCanvas);
     pagesMeta.push({
@@ -3917,6 +3966,12 @@ export function renderDocumentToCanvases(
       hasLtr: page.hasLtr,
     });
   });
+
+  // Release all temporary ink canvases after bleed-through compositing completes
+  for (let i = 0; i < inkLayers.length; i++) {
+    releaseCanvas(inkLayers[i]);
+    inkLayers[i] = null;
+  }
 
   const missingGlyphChars = glyphCtx
     ? Array.from(glyphCtx.missingChars).sort()

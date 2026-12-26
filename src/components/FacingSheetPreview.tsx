@@ -1,12 +1,15 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Maximize2, Minus, Move, Plus, Upload } from 'lucide-react';
+import { AlertTriangle, Maximize2, Minus, Move, Plus, Upload } from 'lucide-react';
 import type { FacingSheetConfig, FacingSheetField } from '../types/facingSheet';
+import { inspectCanvasOutput } from '../utils/canvasDiagnostics';
 import type { FacingSheetRenderResult } from '../utils/facingSheetRenderer';
 
 interface FacingSheetPreviewProps {
   config: FacingSheetConfig;
   renderResult: FacingSheetRenderResult | null;
+  renderError?: string | null;
   hasSheetImage: boolean;
+  hasSignatureImage?: boolean;
   selectedFieldId: string | null;
   onSelectField: (id: string | null) => void;
   onUpdateConfig: (patch: Partial<FacingSheetConfig>) => void;
@@ -38,7 +41,9 @@ type DragState =
 export function FacingSheetPreview({
   config,
   renderResult,
+  renderError = null,
   hasSheetImage,
+  hasSignatureImage = false,
   selectedFieldId,
   onSelectField,
   onUpdateConfig,
@@ -48,6 +53,12 @@ export function FacingSheetPreview({
   const pageFrameRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState<number>(1);
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [canvasIssue, setCanvasIssue] = useState<string | null>(null);
+
+  const expectsContent =
+    hasSheetImage ||
+    hasSignatureImage ||
+    config.fields.some((f) => Boolean(f.value.trim()));
 
   useLayoutEffect(() => {
     const host = canvasHostRef.current;
@@ -55,15 +66,35 @@ export function FacingSheetPreview({
     if (!host) return;
     if (!src) {
       host.replaceChildren();
+      setCanvasIssue(null);
       return;
     }
-    src.id = 'facing-sheet-preview-canvas';
-    src.className = 'block w-full h-full';
-    src.style.display = 'block';
-    src.style.width = '100%';
-    src.style.height = '100%';
-    host.replaceChildren(src);
-  }, [renderResult]);
+    try {
+      src.id = 'facing-sheet-preview-canvas';
+      src.className = 'block w-full h-full';
+      src.style.display = 'block';
+      src.style.width = '100%';
+      src.style.height = '100%';
+      host.replaceChildren(src);
+
+      const check = inspectCanvasOutput(src, 'facing-sheet', {
+        expectNonEmpty: expectsContent,
+      });
+      if (check.error) {
+        setCanvasIssue(check.error);
+      } else if (expectsContent && check.isEmpty) {
+        setCanvasIssue(
+          `Facing Sheet rendered blank white (${check.width}×${check.height}). Canvas memory or image drawing may have failed.`
+        );
+      } else {
+        setCanvasIssue(null);
+      }
+    } catch (err) {
+      const msg = `Failed to mount Facing Sheet canvas: ${err instanceof Error ? err.message : String(err)}`;
+      console.error('[canvas-check:facing-sheet]', err);
+      setCanvasIssue(msg);
+    }
+  }, [renderResult, expectsContent]);
 
   useEffect(() => {
     if (!dragState) return;
@@ -187,6 +218,33 @@ export function FacingSheetPreview({
           </button>
         </div>
       </div>
+
+      {/* Visible error / empty-output banner */}
+      {(renderError || canvasIssue || (renderResult?.layerErrors?.length ?? 0) > 0) && (
+        <div
+          role="alert"
+          className="shrink-0 flex flex-col gap-1 border-b border-red-300 bg-red-50 px-4 py-2 text-xs text-red-900"
+        >
+          {renderError && (
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+              <span>{renderError}</span>
+            </div>
+          )}
+          {canvasIssue && (
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+              <span>{canvasIssue}</span>
+            </div>
+          )}
+          {renderResult?.layerErrors.map((err, i) => (
+            <div key={i} className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+              <span>{err}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Scrollable A4 Stage */}
       <div className="flex-1 overflow-auto p-6 flex justify-center items-start studio-scroll">

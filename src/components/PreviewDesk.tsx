@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Dices,
@@ -11,6 +11,7 @@ import {
 import { STYLE_PRESETS } from '../constants/fontsAndPresets';
 import { formatMissingCharLabel } from '../glyph-test/variantPicker';
 import type { RenderedPageMeta } from '../types/handwriting';
+import { inspectCanvasOutput } from '../utils/canvasDiagnostics';
 
 interface PreviewDeskProps {
   canvases: HTMLCanvasElement[];
@@ -18,6 +19,7 @@ interface PreviewDeskProps {
   missingGlyphChars?: string[];
   glyphsLoading?: boolean;
   isRendering: boolean;
+  renderError?: string | null;
   hasText: boolean;
   activePresetId: string | null;
   onSelectPreset: (presetId: string) => void;
@@ -50,18 +52,36 @@ function PageCanvasCard({
   onDoubleClickPaper,
   onDownloadPng,
 }: PageCanvasCardProps) {
-  const displayRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const [cardError, setCardError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const target = displayRef.current;
-    if (!target) return;
-    target.width = sourceCanvas.width;
-    target.height = sourceCanvas.height;
-    const ctx = target.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, target.width, target.height);
-    ctx.drawImage(sourceCanvas, 0, 0);
-  }, [sourceCanvas]);
+  useLayoutEffect(() => {
+    const host = canvasHostRef.current;
+    if (!host) return;
+    try {
+      sourceCanvas.className = 'block w-full h-auto select-none';
+      sourceCanvas.draggable = false;
+      sourceCanvas.setAttribute('aria-label', `Handwritten sheet page ${meta.pageNumber}`);
+      host.replaceChildren(sourceCanvas);
+
+      const check = inspectCanvasOutput(sourceCanvas, `answer-page-${meta.pageNumber}`, {
+        expectNonEmpty: true,
+      });
+      if (check.error) {
+        setCardError(`Page ${meta.pageNumber}: ${check.error}`);
+      } else if (check.isEmpty) {
+        setCardError(
+          `Page ${meta.pageNumber} rendered blank white (${check.width}×${check.height}). Canvas memory or rendering may have failed.`
+        );
+      } else {
+        setCardError(null);
+      }
+    } catch (err) {
+      const msg = `Page ${meta.pageNumber} mount failed: ${err instanceof Error ? err.message : String(err)}`;
+      console.error('[canvas-check:answer-page]', err);
+      setCardError(msg);
+    }
+  }, [sourceCanvas, meta.pageNumber]);
 
   const scriptLabel =
     meta.hasLtr && meta.hasRtl
@@ -83,15 +103,19 @@ function PageCanvasCard({
       style={cardStyle}
     >
       <div
-        className="bg-white rounded-[3px] shadow-[0_8px_28px_rgba(15,23,42,0.10),0_1px_3px_rgba(15,23,42,0.06)] overflow-hidden ring-1 ring-black/6"
+        className="relative bg-white rounded-[3px] shadow-[0_8px_28px_rgba(15,23,42,0.10),0_1px_3px_rgba(15,23,42,0.06)] overflow-hidden ring-1 ring-black/6"
         onDoubleClick={(e) => onDoubleClickPaper(e.clientX, e.clientY)}
       >
-        <canvas
-          ref={displayRef}
-          className="block w-full h-auto select-none"
-          draggable={false}
-          aria-label={`Handwritten sheet page ${meta.pageNumber}`}
-        />
+        <div ref={canvasHostRef} className="w-full" />
+        {cardError && (
+          <div
+            role="alert"
+            className="absolute inset-x-4 top-4 flex items-start gap-2 rounded-lg border border-red-300 bg-red-50/95 px-3 py-2.5 text-xs text-red-900 shadow-sm"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+            <span>{cardError}</span>
+          </div>
+        )}
       </div>
 
       <div className="flex items-center justify-between px-1 text-xs text-[#4B5563]">
@@ -117,6 +141,7 @@ export function PreviewDesk({
   missingGlyphChars = [],
   glyphsLoading = false,
   isRendering,
+  renderError = null,
   hasText,
   activePresetId,
   onSelectPreset,
@@ -513,6 +538,18 @@ export function PreviewDesk({
           </div>
         </div>
       </div>
+
+      {/* Visible error / empty-output banner */}
+      {renderError && (
+        <div
+          role="alert"
+          className="shrink-0 flex items-center gap-2 border-b border-red-300 bg-red-50 px-4 py-2 text-xs text-red-900"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+          <span className="font-semibold">Preview error:</span>
+          <span>{renderError}</span>
+        </div>
+      )}
 
       {/* Visible missing glyph warning for "My Handwriting" */}
       {missingGlyphChars.length > 0 && (

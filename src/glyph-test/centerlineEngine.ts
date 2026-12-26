@@ -78,7 +78,7 @@ const extractedCache = new Map<string, ExtractedCenterline>();
 const rawExtractedCache = new Map<string, ExtractedCenterline>();
 const renderedCanvasCache = new Map<string, HTMLCanvasElement>();
 const inkProfileCache = new Map<string, GlyphInkProfile>();
-const MAX_RENDERED_CACHE = 2400;
+const MAX_RENDERED_CACHE = 600;
 
 /**
  * Row-by-row horizontal ink hull in normalized sheet-1 pixels.
@@ -2651,7 +2651,7 @@ export function renderAlphaWithRuleInk(
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return canvas;
 
   const rgb = parseHexRgb(inkColor);
@@ -3008,6 +3008,10 @@ export function getCenterlineGlyphCanvas(
   }
 
   if (renderedCanvasCache.size >= MAX_RENDERED_CACHE) {
+    renderedCanvasCache.forEach((c) => {
+      c.width = 0;
+      c.height = 0;
+    });
     renderedCanvasCache.clear();
   }
   renderedCanvasCache.set(key, canvas);

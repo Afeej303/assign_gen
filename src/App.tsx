@@ -65,6 +65,7 @@ import {
   PREVIEW_DPI,
   renderDocumentToCanvases,
 } from './utils/canvasRenderer';
+import { releaseCanvas } from './utils/canvasDiagnostics';
 import { containsArabic, parseMarkdownToLines } from './utils/documentParser';
 import { exportPageToPng, exportPagesToPdf } from './utils/exportUtils';
 import {
@@ -126,6 +127,7 @@ export default function App() {
   const [missingGlyphChars, setMissingGlyphChars] = useState<string[]>([]);
   const [fontsVersion, setFontsVersion] = useState<number>(0);
   const [isRendering, setIsRendering] = useState<boolean>(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -140,6 +142,7 @@ export default function App() {
   const [signatureImg, setSignatureImg] = useState<HTMLImageElement | null>(null);
   const [selectedFsFieldId, setSelectedFsFieldId] = useState<string | null>(null);
   const [fsPdfPageWarning, setFsPdfPageWarning] = useState<string | null>(null);
+  const [fsRenderError, setFsRenderError] = useState<string | null>(null);
   const [fsPreviewResult, setFsPreviewResult] =
     useState<FacingSheetRenderResult | null>(null);
 
@@ -482,17 +485,30 @@ export default function App() {
     }
 
     setIsRendering(true);
+    setRenderError(null);
     const delay = config.scanEnabled ? 105 : 50;
     const handle = window.setTimeout(() => {
-      const result = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
-        targetDpi: PREVIEW_DPI,
-        glyphData,
-        blockSpacingOverrides,
-      });
-      setCanvases(result.canvases);
-      setPagesMeta(result.pagesMeta);
-      setMissingGlyphChars(result.missingGlyphChars);
-      setIsRendering(false);
+      try {
+        const result = renderDocumentToCanvases(parsedLines, lineOverrides, config, {
+          targetDpi: PREVIEW_DPI,
+          glyphData,
+          blockSpacingOverrides,
+        });
+        setCanvases(result.canvases);
+        setPagesMeta(result.pagesMeta);
+        setMissingGlyphChars(result.missingGlyphChars);
+        if (result.canvases.length === 0) {
+          setRenderError('Renderer returned 0 pages. Canvas 2D context may be unavailable.');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('Answer page render failed:', err);
+        setCanvases([]);
+        setPagesMeta([]);
+        setRenderError(`Answer page render failed: ${msg}`);
+      } finally {
+        setIsRendering(false);
+      }
     }, delay);
 
     return () => window.clearTimeout(handle);
@@ -513,6 +529,7 @@ export default function App() {
     if (activeTab !== 'facing-sheet') return;
     const handle = window.setTimeout(() => {
       try {
+        setFsRenderError(null);
         const res = renderFacingSheetToCanvas(
           facingSheetConfig,
           sheetImg,
@@ -522,10 +539,11 @@ export default function App() {
         );
         setFsPreviewResult(res);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         console.error('Facing sheet render failed:', err);
-        setFsPdfPageWarning(
-          `Preview render error: ${err instanceof Error ? err.message : String(err)}`
-        );
+        setFsPreviewResult(null);
+        setFsRenderError(`Facing Sheet render failed: ${msg}`);
+        setFsPdfPageWarning(`Preview render error: ${msg}`);
       }
     }, 35);
     return () => window.clearTimeout(handle);
@@ -537,6 +555,27 @@ export default function App() {
     glyphData,
     glyphCacheVersion,
   ]);
+
+  // Immediately release superseded preview canvases so GPU/backing memory never waits on GC.
+  // Only releases canvases no longer held in active state (never touches export canvases).
+  const prevCanvasesRef = useRef<HTMLCanvasElement[]>([]);
+  useEffect(() => {
+    const prev = prevCanvasesRef.current;
+    prevCanvasesRef.current = canvases;
+    for (const c of prev) {
+      if (!canvases.includes(c)) releaseCanvas(c);
+    }
+  }, [canvases]);
+
+  const prevFsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const next = fsPreviewResult?.canvas ?? null;
+    const prev = prevFsCanvasRef.current;
+    prevFsCanvasRef.current = next;
+    if (prev && prev !== next) {
+      releaseCanvas(prev);
+    }
+  }, [fsPreviewResult]);
 
   const handleUpdateFacingSheetConfig = useCallback(
     (patch: Partial<FacingSheetConfig>) => {
@@ -1226,7 +1265,9 @@ export default function App() {
               <FacingSheetPreview
                 config={facingSheetConfig}
                 renderResult={fsPreviewResult}
+                renderError={fsRenderError}
                 hasSheetImage={Boolean(sheetImg)}
+                hasSignatureImage={Boolean(signatureImg)}
                 selectedFieldId={selectedFsFieldId}
                 onSelectField={setSelectedFsFieldId}
                 onUpdateConfig={handleUpdateFacingSheetConfig}
@@ -1241,6 +1282,7 @@ export default function App() {
                 missingGlyphChars={missingGlyphChars}
                 glyphsLoading={usingMyHandwriting && (!glyphData || !glyphData.ready)}
                 isRendering={isRendering}
+                renderError={renderError}
                 hasText={hasText}
                 activePresetId={activePresetId}
                 onSelectPreset={handleSelectPreset}

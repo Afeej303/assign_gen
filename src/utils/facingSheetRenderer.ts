@@ -19,6 +19,7 @@ import {
 } from '../glyph-test/variantPicker';
 import type { FacingSheetConfig } from '../types/facingSheet';
 import { EXPORT_DPI, LOGICAL_HEIGHT, LOGICAL_WIDTH, PREVIEW_DPI } from './canvasRenderer';
+import { releaseCanvas } from './canvasDiagnostics';
 import { deterministicSignedUnit, hashLineWordSeed } from './spacingResolver';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -116,14 +117,23 @@ export async function rasterizePdfFirstPage(file: File): Promise<PdfRasterizeRes
     }
   }
 
+  const dataUrl = canvas.toDataURL('image/png');
+  const outWidth = canvas.width;
+  const outHeight = canvas.height;
+  releaseCanvas(canvas);
+
   return {
-    dataUrl: canvas.toDataURL('image/png'),
+    dataUrl,
     pageCount,
-    width: canvas.width,
-    height: canvas.height,
+    width: outWidth,
+    height: outHeight,
     isBlank,
   };
 }
+
+let cachedSigSrc = '';
+let cachedSigThreshold = -1;
+let cachedSigCanvas: HTMLCanvasElement | null = null;
 
 /**
  * Removes white / near-white background from a signature image with zero distortion
@@ -134,13 +144,23 @@ export function buildTransparentSignatureCanvas(
   img: HTMLImageElement,
   whiteThreshold: number
 ): HTMLCanvasElement {
+  const roundedThreshold = Math.round(Math.max(0.2, Math.min(0.99, whiteThreshold)) * 1000) / 1000;
+  if (
+    cachedSigCanvas &&
+    cachedSigCanvas.width > 0 &&
+    cachedSigSrc === img.src &&
+    cachedSigThreshold === roundedThreshold
+  ) {
+    return cachedSigCanvas;
+  }
+
   const natW = img.naturalWidth || img.width;
   const natH = img.naturalHeight || img.height;
   const maxDim = 1200;
   const downscale = Math.max(natW, natH) > maxDim ? maxDim / Math.max(natW, natH) : 1;
   const w = Math.max(1, Math.round(natW * downscale));
   const h = Math.max(1, Math.round(natH * downscale));
-  const canvas = document.createElement('canvas');
+  const canvas = cachedSigCanvas ?? document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -177,6 +197,9 @@ export function buildTransparentSignatureCanvas(
   }
 
   ctx.putImageData(imgData, 0, 0);
+  cachedSigSrc = img.src;
+  cachedSigThreshold = roundedThreshold;
+  cachedSigCanvas = canvas;
   return canvas;
 }
 
